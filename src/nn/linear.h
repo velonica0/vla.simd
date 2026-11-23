@@ -6,6 +6,7 @@
 
 #pragma once
 #include "../ops/lm_ops.h"
+#include "../hal/common/aligned.h"
 #include <cstdint>
 #include <vector>
 
@@ -103,7 +104,7 @@ struct Linear {
     const uint16_t* Wh = nullptr;       // IME fp16 tiles (RVV, TCPU_IME=1)
     std::vector<float> packed;
     std::vector<uint16_t> packed_bf16;
-    std::vector<uint16_t> packed_ime;   // fp16 bits, [N/16][K8][2][8][8]
+    avec<uint16_t> packed_ime;   // fp16 bits, [N/16][K8][2][8][8]
     std::vector<float> bias_ime;        // bias as [N/8][64] tiles (ime_f16_bias_tiles)
     void init_ime_bias();
     std::vector<float> deq;             // owned fp32 dequant of a bf16 checkpoint

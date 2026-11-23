@@ -205,7 +205,7 @@ bool Dinov3Vision::encode_f16(int B) const {
     const int TP = (T + 31)/32*32;                   // a view's rows in the tile tensors
     const size_t vw = ime_f16_size(T, H), n = (size_t)H*8;
     const float scale = 1.0f/std::sqrt((float)cfg.head_dim);
-    for (std::vector<uint16_t>* t : {&x16, &h16, &q16, &k16, &v16, &a16})
+    for (avec<uint16_t>* t : {&x16, &h16, &q16, &k16, &v16, &a16})
         if (t->size() < (size_t)B*vw) t->resize((size_t)B*vw);
     if (ff16.size() < (size_t)B*ime_f16_size(T, I)) ff16.resize((size_t)B*ime_f16_size(T, I));
     for (int w = 0; w < B; w++)

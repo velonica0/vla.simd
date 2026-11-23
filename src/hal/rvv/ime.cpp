@@ -28,6 +28,7 @@
 #include "../arch.h"
 #if TCPU_HAL_RVV && TCPU_RVV_IME
 
+#include "../common/aligned.h"
 #include "../common/env.h"
 #include "../simd.h"
 #include "../../ops/lm_ops.h"
@@ -179,8 +180,8 @@ void ime_tile(float* c, const _Float16* a, const _Float16* b, size_t k8,
 
 // One vfwmadot on zero data: the availability probe (SIGILL on a core without IME2).
 void ime_probe_insn() {
-    alignas(64) static _Float16 z[64];
-    alignas(64) float c[64];
+    alignas(128) static _Float16 z[64];
+    alignas(128) float c[64];
     const size_t vl = 64;
     __asm__ volatile(
         "vsetvli  zero, %[vl], e32, m2, ta, ma \n\t"
@@ -199,6 +200,36 @@ bool on_vlen1024() { return __riscv_vlenb()*8 == 1024; }
 
 sigjmp_buf probe_jmp;
 void on_sigill(int) { siglongjmp(probe_jmp, 1); }
+
+// Pin the OpenMP threads one per core, filling the two A100 clusters (CPUs 8-11
+// and 12-15, each with its own L2) alternately. Vector loads served by the cache
+// hierarchy share about 90 bytes/ns per cluster, whatever the working set, so
+// four threads in one cluster run a tile step in 33 ns and two per cluster in
+// 21 ns (TurboVLA at 4 threads: 309 -> 257 ms per chunk, same actions).
+// TCPU_IME_SPREAD=0, or any OpenMP affinity setting, leaves placement alone.
+void spread_threads() {
+#if defined(_OPENMP)
+    if (!hal::env::ime_spread() || std::getenv("OMP_PROC_BIND") || std::getenv("OMP_PLACES") ||
+        std::getenv("GOMP_CPU_AFFINITY")) return;
+    cpu_set_t aff;
+    CPU_ZERO(&aff);
+    if (sched_getaffinity(0, sizeof aff, &aff) != 0) return;
+    std::vector<int> order;                          // 8, 12, 9, 13, ...: by position in the cluster
+    for (int pos=0; pos<4; pos++)
+        for (int c=pos; c<CPU_SETSIZE && c<64; c += 4)
+            if (CPU_ISSET(c, &aff)) order.push_back(c);
+    const int nt = omp_get_max_threads();
+    if (order.empty() || nt > (int)order.size()) return;
+    #pragma omp parallel num_threads(nt)
+    {
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(order[omp_get_thread_num()], &one);
+        sched_setaffinity(0, sizeof one, &one);
+    }
+    std::fprintf(stderr, "vla_simd: IME2 threads pinned across the A100 clusters (%d threads)\n", nt);
+#endif
+}
 
 bool detect() {
     if (!hal::env::ime()) return false;
@@ -230,6 +261,7 @@ bool detect() {
     sigaction(SIGILL, &old, nullptr);
     std::fprintf(stderr, "vla_simd: IME2 fp16 GEMM %s (A100 cores, VLEN 1024)\n",
                  ok ? "on" : "unavailable (vfwmadot raised SIGILL), IME off");
+    if (ok) spread_threads();
     return ok;
 }
 
@@ -305,7 +337,7 @@ void dense_linear_ime(float* out, const float* x, const uint16_t* Wh, const floa
     // A row whose largest |x| exceeds the fp16 range is packed as x * 2^-e and
     // its output rescaled by rs[row] = 2^e in fp32 (exact powers of two; other
     // rows keep rs = 1, so their results are unchanged).
-    static thread_local std::vector<_Float16> xp_buf;
+    static thread_local avec<_Float16> xp_buf;
     static thread_local std::vector<float> rs_buf;
     const size_t nx = (size_t)MB*K8*MT*64;
     if (xp_buf.size() < nx) xp_buf.resize(nx);
@@ -352,7 +384,7 @@ void dense_linear_ime(float* out, const float* x, const uint16_t* Wh, const floa
     #pragma omp parallel
 #endif
   {
-    alignas(64) float c[MT*2*64];
+    alignas(128) float c[MT*2*64];
 #if defined(_OPENMP)
     #pragma omp for schedule(dynamic, 1) collapse(2)
 #endif
@@ -451,7 +483,7 @@ bool ime_attention(float* out, const float* Q, const float* K, const float* V,
     const int    qblocks = (seq_q + QB - 1)/QB;
     const bool   use_mp  = mask || SKP != (size_t)seq_k;
 
-    static thread_local std::vector<_Float16> kp_buf, vt_buf;
+    static thread_local avec<_Float16> kp_buf, vt_buf;
     static thread_local std::vector<float> mp_buf, vm_buf;
     if (kp_buf.size() < (size_t)n_kv*kp_n) kp_buf.resize((size_t)n_kv*kp_n);
     if (vt_buf.size() < (size_t)n_kv*vt_n) vt_buf.resize((size_t)n_kv*vt_n);
@@ -599,9 +631,9 @@ bool ime_attention(float* out, const float* Q, const float* K, const float* V,
     // alpha = exp(m_old - m_new) per chunk.
     constexpr size_t KC = 128;                      // keys per chunk (multiple of 16)
     const size_t KC8 = KC/8;
-    std::vector<_Float16> qp(K8q*SLAB), pp(KC8*SLAB);
+    avec<_Float16> qp(K8q*SLAB), pp(KC8*SLAB);
     std::vector<float> sp(KC8*SLAB), oacc(NBD*2*SLAB);
-    alignas(64) float acc[64*MT], rowv[64*MT], alphav[2*64*MT], c[MT*2*64];
+    alignas(128) float acc[64*MT], rowv[64*MT], alphav[2*64*MT], c[MT*2*64];
     float mrow[8*MT], lrow[8*MT], alpha[8*MT];
     if (fits) {
 #if defined(_OPENMP)
@@ -1088,7 +1120,7 @@ void ime_f16_layernorm(uint16_t* out16, const uint16_t* x16, const float* w_tile
             // One group of 8 rows: tiles [8 rows][8 k] at a stride of one slab.
             const _Float16* p = x + ((size_t)mb*K8*4 + t)*64;
             _Float16* q = out + ((size_t)mb*K8*4 + t)*64;
-            alignas(64) float tile[64];
+            alignas(128) float tile[64];
             float r8[8];
             vfloat32m2_t acc = __riscv_vfmv_v_f_f32m2(0.0f, 64);
             for (int k8=0; k8<K8; k8++)
@@ -1277,7 +1309,7 @@ bool ime_f16_attention(uint16_t* out16, const uint16_t* q16, const uint16_t* k16
 
     // Keys past `rows` in the last key group(s) are junk: -inf for them.
     const size_t kfirst = (size_t)rows/8;                 // first key group with a padded key
-    alignas(64) float padmask[2*256];
+    alignas(128) float padmask[2*256];
     for (size_t g=kfirst; g<K8p; g++)
         for (size_t i=0; i<SLAB; i++)
             padmask[(g - kfirst)*SLAB + i] = g*8 + i%8 < (size_t)rows ? 0.0f : NINF;
@@ -1294,7 +1326,7 @@ bool ime_f16_attention(uint16_t* out16, const uint16_t* q16, const uint16_t* k16
     if (parts < 1) parts = 1;
 
     // idx[i]: the 8x8 transpose as a gather.
-    alignas(64) uint16_t tidx[64];
+    alignas(128) uint16_t tidx[64];
     for (int i=0; i<64; i++) tidx[i] = (uint16_t)((i%8)*8 + i/8);
 
 #if defined(_OPENMP)
@@ -1303,9 +1335,9 @@ bool ime_f16_attention(uint16_t* out16, const uint16_t* q16, const uint16_t* k16
   {
     constexpr size_t KC = 128;                            // keys per chunk (multiple of 16)
     const size_t KC8 = KC/8;
-    std::vector<_Float16> pp(KC8*SLAB), kv_heap;
+    avec<_Float16> pp(KC8*SLAB), kv_heap;
     std::vector<float> sp(KC8*SLAB), oacc(NBD*2*SLAB);
-    alignas(64) float acc[256], rowv[256], alphav[512], c[512], ilv[256];
+    alignas(128) float acc[256], rowv[256], alphav[512], c[512], ilv[256];
     float mrow[32], lrow[32], alpha[32];
     const vuint16m1_t vtidx = __riscv_vle16_v_u16m1(tidx, 64);
     _Float16* kp = tcm_block();

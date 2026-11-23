@@ -183,7 +183,7 @@ void SiglipVision::encode(const float* pixels, float* out, nn::Scratch& sc) cons
     bool done = false;
     if (f16) {
         vp.tic();
-        std::vector<uint16_t> x16(ime_f16_size(NP, H));
+        avec<uint16_t> x16(ime_f16_size(NP, H));
         ime_f16_pack(x16.data(), h.data(), NP, H);
         vp.toc(vp.pos);
         for (int L = 0; L < cfg.n_layers; L++)
