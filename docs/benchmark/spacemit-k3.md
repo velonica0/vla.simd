@@ -374,6 +374,25 @@ Successes out of 20. TurboVLA's tasks 0 to 3 match a partial run of the earlier 
 so its 36.5% cannot be attributed to the checkpoint or to the fp16 path; open loop, the build's
 actions are within 1.4e-3 of FP32.
 
+The same suite on the later build (`297ff0f`, 2026-11-23, aligned operands, pinned threads, 4
+threads with TCM), with SmolVLA's language model and action expert on tile tensors and with int8
+layers in TurboVLA's DINOv3 encoder:
+
+| Model | Task 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | Total | Mean request |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| SmolVLA, whole model on tiles | 10 | 12 | 3 | 12 | 1 | 11 | 8 | 1 | 3 | 14 | 75/200 (37.5%) | 1,172 ms |
+| TurboVLA, `TURBOVLA_INT8=1` | 19 | 20 | 20 | 16 | 19 | 19 | 17 | 20 | 20 | 20 | 190/200 (95.0%) | 207 ms |
+| TurboVLA, `TURBOVLA_INT8=6` | 18 | 20 | 20 | 17 | 20 | 19 | 18 | 20 | 17 | 19 | 188/200 (94.0%) | 202 ms |
+| TurboVLA, `TURBOVLA_INT8=7` | 18 | 20 | 20 | 19 | 20 | 19 | 17 | 20 | 17 | 17 | 187/200 (93.5%) | 194 ms |
+
+SmolVLA's 75/200 against 73/200 above shows no loss from the tile path in the language model and
+the expert, and its inference per env step falls from 215 to 148 ms. Its task 6 is from a second
+server start: in the first, the client lost one reply after four episodes (30 s receive timeout;
+no request took more than 1,209 ms on the server). No TurboVLA int8 configuration differs
+significantly from the fp16 run's 191/200 (two-sided Fisher exact test, p = 0.51 for the largest
+gap), and 200 episodes cannot rank the three against each other. TurboVLA fp16 was not rerun on
+this build.
+
 ### Serving vla.simd to vla.cpp's clients
 
 `tools/vla_cpp_server.py` serves a SmolVLA or TurboVLA checkpoint over vla.cpp's ZeroMQ + protobuf
