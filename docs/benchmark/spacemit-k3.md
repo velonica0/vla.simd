@@ -4,7 +4,7 @@ With the fastest configuration, FP32 median latency is 805.0 ms for TurboVLA and
 on the eight X100 cores, about 2× the Raspberry Pi 5 for both. The opt-in BF16 path
 (`TCPU_BF16_DEQ=0`) brings SmolVLA to 4,195 ms. Only these two models were run. The opt-in IME2
 path on the eight A100 cores (`TCPU_IME=1`) brings a chunk to about 2.1 s for SmolVLA and 346 ms for
-TurboVLA, and with fp16 tile tensors and the cores' TCM to 1.1 s and 160 ms; see
+TurboVLA, and with fp16 tile tensors and the cores' TCM to 0.8 s and 149 ms; see
 [A100 cores with IME2](#a100-cores-with-ime2-opt-in). ACT INT8, on the IME integer kernel, takes
 212 ms on the X100 cores against 620 ms for FP32; see
 [ACT INT8](#act-int8-with-the-ime-integer-kernel). In closed-loop LIBERO, TurboVLA
@@ -183,6 +183,66 @@ a replacement supply the same 8-thread load ran for ten minutes per model, twice
 first of those two runs an `sshd` and a `dbus-daemon` process segfaulted and the board reset 2.5
 minutes after the load ended; the second run was clean. The cause is not established, so the
 LIBERO-Long runs below used 4 threads.
+
+### Load alignment, thread placement and the whole SmolVLA on tiles
+
+Commits `48ff926`, `f3c51ac` and `297ff0f` (2026-11-23) follow from a benchmark of the tile
+kernel's loads on one to four A100 cores (per k-step of the fp16 kernel: 8 `vfwmadot` and 768 bytes
+of operands).
+
+| Per k-step, one A100 core, operands in L1 | ns |
+| --- | --- |
+| `vfwmadot` alone | 9.2 |
+| Loads alone, addresses a multiple of 128 bytes | 12.0 |
+| Loads alone, one per tile, addresses a multiple of 16 bytes | 54 |
+| Loads alone, wide, addresses a multiple of 16 bytes | 14 to 17 |
+| Full kernel, wide loads | 19.6 |
+
+A load that is not aligned to 128 bytes pays per load instruction, which is why the wide loads
+above doubled the loop on `malloc`-aligned buffers. The IME operands are now aligned to 128 bytes.
+
+Cache-served vector loads also share a bandwidth of about 90 bytes/ns per four-core cluster (CPUs
+8-11 and 12-15), even for L1-sized working sets; TCM loads do not count. A step costs
+max(19.7 ns, busy cores in the cluster × bytes from cache / 90):
+
+| Operands | Busy cores in the cluster | Predicted (ns) | Measured |
+| --- | --- | --- | --- |
+| Both from cache | 1 / 2 / 3 / 4 | 19.7 / 19.7 / 25.6 / 34.1 | 19.7 / 21.4 / 25.8 / 33.4 |
+| Activations in TCM | 4 | 19.7 | 19.7 |
+| Both from cache, two cores per cluster | 2 | 19.7 | 20.8 |
+
+So with `TCPU_IME=1` the OpenMP threads are now pinned one per core, alternating between the two
+clusters (`TCPU_IME_SPREAD=0`, or any OpenMP affinity variable, turns this off). TurboVLA at 4
+threads without TCM: 309 ms with all four in one cluster, 257 ms with two per cluster, same actions.
+
+SmolVLA's language-model prefix and action expert also run on fp16 tile tensors now
+(`TCPU_IME_F16_LM=0` keeps them on FP32 tensors), with RMS norm, the SiLU gate and masked
+grouped-query attention as tile operators. A non-finite action makes both rerun in FP32.
+
+| Per chunk, A100 cores, fp16 tiles and TCM | Threads | SmolVLA (LIBERO checkpoint) | TurboVLA |
+| --- | --- | --- | --- |
+| `c9dff97` | 8 | 1,097 ms | 160 ms |
+| Aligned operands, pinned threads, SmolVLA prefix and expert on tiles | 8 | 795 ms | 149 ms |
+| `c9dff97` | 4 | about 1,780 ms | 228 ms |
+| Aligned operands, pinned threads, SmolVLA prefix and expert on tiles | 4 | 1,165 ms | 197 ms |
+| Max action difference vs FP32 | | 3.1e-3 | 1.8e-3 |
+
+Medians of 3 to 20 benchmark queries; these builds have not been run for ten minutes at 8 threads.
+SmolVLA at 8 threads: vision 377 ms, prefix 141 ms, expert 272 ms.
+
+A W8A8 layer can also sit inside the tile path on the A100 cores: the rows are quantized per chunk
+straight into the `vmadot` layout in the TCM and the result is written as fp16 tiles.
+`TURBOVLA_INT8` selects groups of the DINOv3 encoder's GEMMs (1 attention projections, 2 MLP up, 4
+MLP down; `TURBOVLA_INT8_FROM`/`_TO` limit the layers), and `SMOLVLA_INT8` works as before.
+
+| TurboVLA, 4 threads, TCM | Median (ms) | Max / mean action difference vs FP32 |
+| --- | --- | --- |
+| All fp16 | 201 | 1.8e-3 / 2.3e-4 |
+| `TURBOVLA_INT8=1` | 193 | 2.1e-2 / 3.7e-3 |
+| `TURBOVLA_INT8=6` | 190 | 3.5e-2 / 4.5e-3 |
+| `TURBOVLA_INT8=7` | 180 | 4.9e-2 / 7.3e-3 |
+
+Without TCM the last row is 191 ms against 255 ms for fp16.
 
 ## ACT INT8 with the IME integer kernel
 
