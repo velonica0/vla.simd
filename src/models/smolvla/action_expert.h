@@ -48,7 +48,7 @@ struct FlowW {
 // per-step activations, ~1 MB of malloc/free per step.
 struct DenoiseScratch {
     std::vector<float> h, hn, q, attn, o, hn2, g, u, gu, dn, ks, vs;
-    std::vector<float> aemb, te, at, mlp1, hf;   // embed_suffix + out norm, per step
+    std::vector<float> aemb, te, at, mlp1, hf, ones;   // embed_suffix + out norm, per step
     std::vector<std::vector<float>> Kf, Vf;   // per self-attn layer, prefix half written once
 };
 
@@ -89,6 +89,17 @@ struct ActionExpert {
     void denoise(const std::vector<VlmKV>& kv, int n_prefix, const float* noise,
                  const float* mask_full, const int* pos_full, float* out,
                  const float* prev, const float* weights, float max_guidance) const;
+
+    // The same with the layers on IME2 fp16 tile tensors (K3 A100 cores), from
+    // the k16/v16 of SmollmVlm::prefix_forward_f16. f16 is set by load() when
+    // every layer can run there. Returns false, with `out` not to be used, when
+    // a value left fp16's range or the attention kernel refused.
+    bool f16 = false;
+    std::vector<float> ln_tiles;      // per layer: ln_in, ln_post as [expert_h/8][64] tiles
+    nn::Linear at1_l, at2_l;          // action_time_mlp through the packed GEMM (f16 only)
+    bool denoise_f16(const std::vector<VlmKV>& kv, int n_prefix, const float* noise,
+                     const float* mask_full, const int* pos_full, float* out,
+                     const float* prev, const float* weights, float max_guidance) const;
 };
 
 } // namespace tcpu

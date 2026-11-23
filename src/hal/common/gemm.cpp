@@ -103,6 +103,14 @@ void ime_f16_rope(uint16_t*, const float*, const float*, int, int, int) { std::a
 bool ime_f16_attention(uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*, int, int, int, float) {
     return false;
 }
+void ime_f16_rmsnorm(uint16_t*, const uint16_t*, const float*, int, int, float) { std::abort(); }
+void ime_f16_silu_gate(uint16_t*, const uint16_t*, int, int) { std::abort(); }
+size_t ime_f16_mask_size(int, int) { return 0; }
+void ime_f16_mask_tiles(float*, const float*, int, int) { std::abort(); }
+bool ime_f16_attention_gqa(uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*, int, int, int, int,
+                           int, float, const float*) {
+    return false;
+}
 bool ime_attention_enabled() { return false; }
 bool ime_attention(float*, const float*, const float*, const float*, int, int, int, int, int,
                    float, const float*) {

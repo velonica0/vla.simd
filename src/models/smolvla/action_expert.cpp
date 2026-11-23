@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 
 namespace tcpu {
@@ -157,6 +158,22 @@ bool ActionExpert::load(const std::string& dir) {
         return false;
     }
 
+    f16 = ime_f16_enabled() && hal::env::ime_f16_lm() && EH%16 == 0 && EF%16 == 0 && KV%16 == 0 &&
+          cfg.head_dim%16 == 0 && cfg.head_dim <= 256;
+    for (ExpertLayerW& w : layers)
+        for (nn::Linear* l : {&w.q, &w.k, &w.v, &w.o, &w.gate, &w.up, &w.down})
+            f16 = f16 && l->f16_ok();
+    ln_tiles.clear();
+    if (f16) {
+        at1_l.init(flow.at1_w, flow.at1_b, EH, 2*EH, Role::Gemm);
+        at2_l.init(flow.at2_w, flow.at2_b, EH, EH, Role::Gemm);
+        ln_tiles.resize((size_t)NL*2*EH*8);
+        for (int L = 0; L < NL; L++) {
+            ime_f16_bias_tiles(ln_tiles.data() + (size_t)(2*L)*EH*8, layers[L].ln_in, EH);
+            ime_f16_bias_tiles(ln_tiles.data() + (size_t)(2*L + 1)*EH*8, layers[L].ln_post, EH);
+        }
+    }
+
     bool all = true;
     for (ExpertLayerW& w : layers)
         for (nn::Linear* l : {&w.q, &w.k, &w.v, &w.o, &w.gate, &w.up, &w.down})
@@ -195,6 +212,14 @@ void ActionExpert::embed_suffix(const float* x_t, float time, float* suffix) con
     }
 
     std::vector<float>& mlp1 = ds.mlp1;
+    if (f16) {
+        // the tile path: the two wide layers on the packed GEMM, silu vectorized
+        at1_l.forward(mlp1.data(), at.data(), C);
+        if (ds.ones.size() < (size_t)C*EH) ds.ones.assign((size_t)C*EH, 1.0f);
+        silu_gate(mlp1.data(), mlp1.data(), ds.ones.data(), C*EH);
+        at2_l.forward(suffix, mlp1.data(), C);
+        return;
+    }
     dense_linear(mlp1.data(), at.data(), flow.at1_w, flow.at1_b, C, EH, 2*EH);
     for (size_t i = 0; i < (size_t)C*EH; i++) { float x = mlp1[i]; mlp1[i] = x/(1.0f + std::exp(-x)); }
     dense_linear(suffix, mlp1.data(), flow.at2_w, flow.at2_b, C, EH, EH);
@@ -392,6 +417,168 @@ void ActionExpert::denoise(const std::vector<VlmKV>& kv, int n_prefix, const flo
     P.wall = std::chrono::duration<double, std::milli>(
                  std::chrono::steady_clock::now() - wall0).count();
     P.report();
+}
+
+// The denoise loop with every layer on fp16 tile tensors. The suffix is one
+// tensor of `chunk` rows. Self-attention keys are ordered suffix first, padded to
+// whole 32-row blocks, then the prefix: the K and V projections then write the
+// suffix's blocks in place each step and the prefix blocks, copied once, never
+// move. Key order does not matter to attention; the mask is permuted to match.
+// The embedding in front and the output norm and projection behind are tiny and
+// stay in fp32, as does the Euler integration.
+bool ActionExpert::denoise_f16(const std::vector<VlmKV>& kv, int n_prefix, const float* noise,
+                               const float* mask_full, const int* pos_full, float* out,
+                               const float* prev, const float* weights, float max_guidance) const {
+    const int EH = cfg.expert_h, EF = cfg.expert_ffn, QF = cfg.q_full(), KV = cfg.kv_full();
+    const int C = cfg.chunk, HD = cfg.head_dim, MAD = cfg.max_action_dim, NL = cfg.n_layers;
+    const int SK = n_prefix + C, CP = (C + 31)/32*32, SKS = CP + n_prefix;
+    const float scale = 1.0f/std::sqrt((float)HD);
+    const float BLOCK = std::numeric_limits<float>::lowest();
+
+    hal::ScopedTeamClamp clamp(hal::env::expert_threads());
+    ExpertProf& P = prof();
+    P = ExpertProf{};
+    const auto wall0 = std::chrono::steady_clock::now();
+
+    // masks: cross-attention sees the prefix; self-attention sees [suffix | pad | prefix]
+    std::vector<float> m((size_t)C*SKS), mt_self(ime_f16_mask_size(C, SKS)), mt_cross(ime_f16_mask_size(C, n_prefix));
+    for (int i = 0; i < C; i++) {
+        float* r = m.data() + (size_t)i*SKS;
+        const float* src = mask_full + (size_t)i*SK;
+        for (int j = 0; j < C; j++) r[j] = src[n_prefix + j];
+        for (int j = C; j < CP; j++) r[j] = BLOCK;
+        for (int j = 0; j < n_prefix; j++) r[CP + j] = src[j];
+    }
+    ime_f16_mask_tiles(mt_self.data(), m.data(), C, SKS);
+    for (int i = 0; i < C; i++)
+        std::memcpy(m.data() + (size_t)i*n_prefix, mask_full + (size_t)i*SK, n_prefix*sizeof(float));
+    ime_f16_mask_tiles(mt_cross.data(), m.data(), C, n_prefix);
+
+    std::vector<int> pos_rebased(C);
+    int pmin = pos_full[0];
+    for (int i = 1; i < C; i++) if (pos_full[i] < pmin) pmin = pos_full[i];
+    for (int i = 0; i < C; i++) pos_rebased[i] = pos_full[i] - pmin;
+    std::vector<float> ct_full, st_full, ct_reb, st_reb;
+    rope_neox_f16_tables(ct_full, st_full, pos_full, C, HD, cfg.rope_base);
+    rope_neox_f16_tables(ct_reb, st_reb, pos_rebased.data(), C, HD, cfg.rope_base);
+
+    // per-layer keys and values: self layers [suffix blocks | prefix blocks], cross
+    // layers the cache reprojected through the layer's k and v
+    const size_t npk = ime_f16_size(n_prefix, KV), nsk = ime_f16_size(CP, KV);
+    std::vector<avec<uint16_t>> Kt(NL), Vt(NL);
+    for (int L = 0; L < NL; L++) {
+        if (layers[L].is_self_attn) {
+            Kt[L].assign(nsk + npk, 0);
+            Vt[L].assign(nsk + npk, 0);
+            std::memcpy(Kt[L].data() + nsk, kv[L].k16.data(), npk*sizeof(uint16_t));
+            std::memcpy(Vt[L].data() + nsk, kv[L].v16.data(), npk*sizeof(uint16_t));
+        } else {
+            Kt[L].resize(npk);
+            Vt[L].resize(npk);
+            const ImeF16Job jk = layers[L].k.f16_job(Kt[L].data()), jv = layers[L].v.f16_job(Vt[L].data());
+            ime_f16_linear(&jk, 1, kv[L].k16.data(), n_prefix, KV);
+            ime_f16_linear(&jv, 1, kv[L].v16.data(), n_prefix, KV);
+        }
+    }
+
+    const size_t nh = ime_f16_size(C, EH), nq = ime_f16_size(C, QF), nf = ime_f16_size(C, EF);
+    avec<uint16_t> h(nh), hn(nh), o(nh), q(nq), attn(nq), g(nf), u(nf);
+    std::vector<float> hf((size_t)C*EH), hfn(hf.size());
+    std::vector<float> x(noise, noise + (size_t)C*MAD), v_t((size_t)C*MAD);
+    const float dt = -1.0f/(float)cfg.num_steps;
+    bool ok = true;
+
+    for (int step = 0; step < cfg.num_steps && ok; step++) {
+        const double td = 1.0 + step*(-1.0/cfg.num_steps);
+        const float time = (float)td;
+        P.tic();
+        embed_suffix(x.data(), time, hf.data());
+        ime_f16_pack(h.data(), hf.data(), C, EH);
+        P.toc(P.embed);
+
+        for (int L = 0; L < NL && ok; L++) {
+            const ExpertLayerW& w = layers[L];
+            const float* lt = ln_tiles.data() + (size_t)(2*L)*EH*8;
+            P.tic();
+            ime_f16_rmsnorm(hn.data(), h.data(), lt, C, EH, cfg.rms_eps);
+            P.toc(P.norm);
+            if (w.is_self_attn) {
+                P.tic();
+                const ImeF16Job qkv[3] = {w.q.f16_job(q.data()), w.k.f16_job(Kt[L].data()), w.v.f16_job(Vt[L].data())};
+                ime_f16_linear(qkv, 3, hn.data(), C, EH);
+                P.toc(P.qkv);
+                P.tic();
+                ime_f16_rope(q.data(), ct_full.data(), st_full.data(), C, cfg.n_q, HD);
+                ime_f16_rope(Kt[L].data(), ct_full.data(), st_full.data(), C, cfg.n_kv, HD);
+                P.toc(P.rope);
+                P.tic();
+                ok = ime_f16_attention_gqa(attn.data(), q.data(), Kt[L].data(), Vt[L].data(), C, SKS,
+                                           cfg.n_q, cfg.n_kv, HD, scale, mt_self.data());
+                P.toc(P.attn);
+            } else {
+                P.tic();
+                const ImeF16Job jq = w.q.f16_job(q.data());
+                ime_f16_linear(&jq, 1, hn.data(), C, EH);
+                P.toc(P.qkv);
+                P.tic();
+                ime_f16_rope(q.data(), ct_reb.data(), st_reb.data(), C, cfg.n_q, HD);
+                P.toc(P.rope);
+                P.tic();
+                ok = ime_f16_attention_gqa(attn.data(), q.data(), Kt[L].data(), Vt[L].data(), C, n_prefix,
+                                           cfg.n_q, cfg.n_kv, HD, scale, mt_cross.data());
+                P.toc(P.attn);
+            }
+            P.tic();
+            const ImeF16Job jo = w.o.f16_job(o.data());
+            ime_f16_linear(&jo, 1, attn.data(), C, QF);
+            P.toc(P.proj);
+            P.tic();
+            ime_f16_add(h.data(), o.data(), C, EH);
+            P.toc(P.res);
+
+            P.tic();
+            ime_f16_rmsnorm(hn.data(), h.data(), lt + (size_t)EH*8, C, EH, cfg.rms_eps);
+            P.toc(P.norm);
+            P.tic();
+            const ImeF16Job gu[2] = {w.gate.f16_job(g.data()), w.up.f16_job(u.data())};
+            ime_f16_linear(gu, 2, hn.data(), C, EH);
+            P.toc(P.mlp);
+            P.tic();
+            ime_f16_silu_gate(g.data(), u.data(), C, EF);
+            P.toc(P.silu);
+            P.tic();
+            const ImeF16Job jd = w.down.f16_job(o.data());
+            ime_f16_linear(&jd, 1, g.data(), C, EF);
+            P.toc(P.mlp);
+            P.tic();
+            ime_f16_add(h.data(), o.data(), C, EH);
+            P.toc(P.res);
+        }
+        if (!ok) break;
+
+        P.tic();
+        ok = ime_f16_unpack(hf.data(), h.data(), C, EH);
+        rmsnorm(hfn.data(), hf.data(), out_norm, C, EH, cfg.rms_eps);
+        dense_linear(v_t.data(), hfn.data(), flow.aout_w, flow.aout_b, C, MAD, EH);
+        P.toc(P.out);
+        if (prev) {
+            const float tau = (float)(1.0 - td), s = (1.0f - tau)*(1.0f - tau);
+            const float gw = std::min((1.0f - tau)/tau*((s + tau*tau)/s), max_guidance);
+            for (int r = 0; r < C; r++)
+                for (int j = 0; j < MAD; j++) {
+                    const size_t i = (size_t)r*MAD + j;
+                    v_t[i] -= gw*((prev[i] - (x[i] - time*v_t[i]))*weights[r]);
+                }
+        }
+        for (size_t i = 0; i < x.size(); i++) x[i] += dt*v_t[i];
+    }
+    for (float value : x) ok = ok && std::isfinite(value);
+    if (ok) std::memcpy(out, x.data(), (size_t)C*MAD*sizeof(float));
+
+    P.wall = std::chrono::duration<double, std::milli>(
+                 std::chrono::steady_clock::now() - wall0).count();
+    P.report();
+    return ok;
 }
 
 } // namespace tcpu

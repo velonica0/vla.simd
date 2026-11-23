@@ -190,6 +190,20 @@ void ime_f16_rope_tables(float* ct, float* st, const float* cos_t, const float* 
 void ime_f16_rope(uint16_t* x, const float* ct, const float* st, int rows, int heads, int head_dim);
 bool ime_f16_attention(uint16_t* out, const uint16_t* q, const uint16_t* k, const uint16_t* v,
                        int rows, int heads, int head_dim, float scale);
+// The operators of a Llama-style block on tile tensors (SmolLM2 prefix, SmolVLA
+// expert). ime_f16_rmsnorm takes its weight as ime_f16_bias_tiles tiles;
+// ime_f16_silu_gate overwrites g with silu(g)*u. ime_f16_attention_gqa is
+// grouped-query attention with separate query and key tensors and an additive
+// mask packed by ime_f16_mask_tiles (ime_f16_mask_size floats; a blocked entry
+// is -inf or FLT lowest; mask may be nullptr): q [rows_q][n_q*head_dim], k and v
+// [rows_k][n_kv*head_dim]. A query row with every key blocked gets the mean of V.
+void ime_f16_rmsnorm(uint16_t* out, const uint16_t* x, const float* w_tiles, int rows, int K, float eps);
+void ime_f16_silu_gate(uint16_t* g, const uint16_t* u, int rows, int K);
+size_t ime_f16_mask_size(int rows_q, int rows_k);
+void ime_f16_mask_tiles(float* mt, const float* mask, int rows_q, int rows_k);
+bool ime_f16_attention_gqa(uint16_t* out, const uint16_t* q, const uint16_t* k, const uint16_t* v,
+                           int rows_q, int rows_k, int n_q, int n_kv, int head_dim, float scale,
+                           const float* mask_tiles);
 
 // Same GEMM, output stored TRANSPOSED: out_t[n*ldo + t] (in-register 8x8 transpose
 // epilogue, masked stores). Produces attention's K^T layout straight from the K

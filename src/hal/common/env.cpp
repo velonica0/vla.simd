@@ -211,6 +211,11 @@ bool ime_tcm() {
     return v;
 }
 
+bool ime_f16_lm() {
+    static const bool v = flag_on("TCPU_IME_F16_LM", true);
+    return v;
+}
+
 bool ime_spread() {
     static const bool v = flag_on("TCPU_IME_SPREAD", true);
     return v;

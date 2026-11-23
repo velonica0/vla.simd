@@ -140,6 +140,10 @@ bool ime_f16();
 // processes using it at once corrupt each other, and its threads pin to cores.
 bool ime_tcm();
 
+// TCPU_IME_F16_LM=0: with fp16 tile tensors on, keep SmolVLA's language-model
+// prefix and action expert on fp32 tensors between the IME2 kernels (default on).
+bool ime_f16_lm();
+
 // TCPU_IME_SPREAD=0: with TCPU_IME=1, do not pin the OpenMP threads. Default on:
 // each thread is pinned to its own A100 core, alternating between the two
 // four-core clusters, because cache-served vector loads share a bandwidth per

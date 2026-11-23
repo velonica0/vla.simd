@@ -608,6 +608,54 @@ static void test_f16_tiles() {
         naive_attention(ref, x.data(), kx.data(), vx.data(), nullptr, rows, rows, heads, heads, hd, scale);
         expect_close("ime_f16_attention", got, ref, one, 3e-3);
     }
+    {   // The operators of a Llama-style block: rmsnorm, silu gate, grouped-query masked attention.
+        const int rq = 50, rk = 83, nq = 6, nkv = 2, hd = 32, KQ = nq*hd, KK = nkv*hd;
+        const auto x = round16(rv((size_t)rq*KQ, -2.f, 2.f), rq, KQ), u = round16(rv((size_t)rq*KQ), rq, KQ);
+        const auto w = rv(KQ, 0.5f, 1.5f);
+        std::vector<uint16_t> xt(ime_f16_size(rq, KQ)), ut(xt.size()), zt(xt.size());
+        std::vector<float> wt((size_t)KQ*8), got((size_t)rq*KQ), fref(got.size());
+        std::vector<double> one(got.size(), 1.0);
+        ime_f16_pack(xt.data(), x.data(), rq, KQ);
+        ime_f16_pack(ut.data(), u.data(), rq, KQ);
+        ime_f16_bias_tiles(wt.data(), w.data(), KQ);
+        ime_f16_rmsnorm(zt.data(), xt.data(), wt.data(), rq, KQ, 1e-5f);
+        CHECK(ime_f16_unpack(got.data(), zt.data(), rq, KQ), "ime_f16_rmsnorm produced non-finite values");
+        rmsnorm(fref.data(), x.data(), w.data(), rq, KQ, 1e-5f);
+        expect_close("ime_f16_rmsnorm", got, std::vector<double>(fref.begin(), fref.end()), one, 3e-3);
+
+        zt = xt;
+        ime_f16_silu_gate(zt.data(), ut.data(), rq, KQ);
+        CHECK(ime_f16_unpack(got.data(), zt.data(), rq, KQ), "ime_f16_silu_gate produced non-finite values");
+        for (size_t i = 0; i < got.size(); i++) fref[i] = x[i]/(1.0f + std::exp(-x[i]))*u[i];
+        expect_close("ime_f16_silu_gate", got, std::vector<double>(fref.begin(), fref.end()), one, 2e-3);
+
+        const auto kx = round16(rv((size_t)rk*KK), rk, KK), vx = round16(rv((size_t)rk*KK), rk, KK);
+        std::vector<uint16_t> kt(ime_f16_size(rk, KK)), vt(kt.size());
+        ime_f16_pack(kt.data(), kx.data(), rk, KK);
+        ime_f16_pack(vt.data(), vx.data(), rk, KK);
+        const float scale = 1.0f/std::sqrt((float)hd), BLOCK = std::numeric_limits<float>::lowest();
+        std::vector<float> mask((size_t)rq*rk, 0.0f);
+        for (int i = 0; i < rq; i++)
+            for (int j = 0; j < rk; j++)
+                if ((i*7 + j*3)%5 == 0 || j > 40 + i) mask[(size_t)i*rk + j] = BLOCK;
+        for (int j = 0; j < rk; j++) mask[(size_t)13*rk + j] = BLOCK;      // a fully blocked query row
+        std::vector<float> mt(ime_f16_mask_size(rq, rk));
+        ime_f16_mask_tiles(mt.data(), mask.data(), rq, rk);
+        CHECK(ime_f16_attention_gqa(zt.data(), xt.data(), kt.data(), vt.data(), rq, rk, nq, nkv, hd, scale, mt.data()),
+              "ime_f16_attention_gqa refused");
+        CHECK(ime_f16_unpack(got.data(), zt.data(), rq, KQ), "ime_f16_attention_gqa produced non-finite values");
+        std::vector<float> minf(mask);
+        for (float& m : minf) if (m == BLOCK) m = -INFINITY;
+        std::vector<double> ref;
+        naive_attention(ref, x.data(), kx.data(), vx.data(), minf.data(), rq, rk, nq, nkv, hd, scale);
+        for (int h = 0; h < nq; h++)                                       // row 13: the mean of V
+            for (int c = 0; c < hd; c++) {
+                double a = 0.0;
+                for (int j = 0; j < rk; j++) a += vx[((size_t)j*nkv + h/(nq/nkv))*hd + c];
+                ref[((size_t)13*nq + h)*hd + c] = a/rk;
+            }
+        expect_close("ime_f16_attention_gqa", got, ref, one, 3e-3);
+    }
     {   // A value past fp16's range must be reported, not returned.
         std::vector<float> x(64*32, 1.0f);
         x[100] = 1e6f;

@@ -236,10 +236,6 @@ std::vector<float> SmolvlaModel::predict_normalized(
     std::vector<int> pos(n_prefix);
     { int c = 0; for (int i = 0; i < n_prefix; i++) { c += pad[i]; pos[i] = c - 1; } }
 
-    std::vector<VlmKV> kv;
-    vlm.prefix_forward(prefix.data(), pmask.data(), pos.data(), n_prefix, kv);
-    lap("vlm_prefill");
-
     // ---- denoise mask + positions ----
     const int SK = n_prefix + C;
     int prefix_offset = 0; for (int j = 0; j < n_prefix; j++) prefix_offset += pad[j];
@@ -252,6 +248,20 @@ std::vector<float> SmolvlaModel::predict_normalized(
     }
 
     std::vector<float> actions((size_t)C * MAD);
+    std::vector<VlmKV> kv;
+    // On IME2 the prefix and the expert run on fp16 tile tensors. A value past
+    // fp16's range shows up as a non-finite action, and both then rerun in fp32.
+    if (vlm.f16 && aex.f16 &&
+        vlm.prefix_forward_f16(prefix.data(), pmask.data(), pos.data(), n_prefix, kv)) {
+        lap("vlm_prefill");
+        if (aex.denoise_f16(kv, n_prefix, noise, dmask.data(), pos_full.data(), actions.data(),
+                            prev, weights, max_guidance)) {
+            lap("denoise");
+            return actions;
+        }
+    }
+    vlm.prefix_forward(prefix.data(), pmask.data(), pos.data(), n_prefix, kv);
+    lap("vlm_prefill");
     aex.denoise(kv, n_prefix, noise, dmask.data(), pos_full.data(), actions.data(),
                 prev, weights, max_guidance);
     lap("denoise");

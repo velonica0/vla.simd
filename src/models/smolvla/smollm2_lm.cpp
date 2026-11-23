@@ -7,6 +7,7 @@
 #include "smollm2_lm.h"
 #include "models/arena.h"
 #include "ops/lm_ops.h"
+#include "hal/common/env.h"
 #include "io/files.h"
 #include <cmath>
 #include <cstdio>
@@ -78,6 +79,83 @@ bool SmollmVlm::load(const std::string& dir) {
     if (!nn::Linear::bf16_keeps_raw()) {
         wbf.clear();
         wbf.shrink_to_fit();
+    }
+
+    f16 = ime_f16_enabled() && hal::env::ime_f16_lm() && H%16 == 0 && F%16 == 0 && KV%16 == 0 &&
+          cfg.head_dim%16 == 0 && cfg.head_dim <= 256;
+    for (const VlmLayerW& w : layers)
+        f16 = f16 && w.q.f16_ok() && w.k.f16_ok() && w.v.f16_ok() && w.o.f16_ok() &&
+              w.gate.f16_ok() && w.up.f16_ok() && w.down.f16_ok();
+    ln_tiles.clear();
+    if (f16) {
+        ln_tiles.resize((size_t)NL*2*H*8);
+        for (int L = 0; L < NL; L++) {
+            ime_f16_bias_tiles(ln_tiles.data() + (size_t)(2*L)*H*8, layers[L].ln_in, H);
+            ime_f16_bias_tiles(ln_tiles.data() + (size_t)(2*L + 1)*H*8, layers[L].ln_post, H);
+        }
+    }
+    return true;
+}
+
+void rope_neox_f16_tables(std::vector<float>& ct, std::vector<float>& st, const int* pos, int rows,
+                          int head_dim, float base) {
+    const int half = head_dim/2;
+    const double theta_scale = std::pow((double)base, -2.0/head_dim);
+    std::vector<float> c((size_t)rows*head_dim), s(c.size());
+    for (int t = 0; t < rows; t++) {
+        double theta = (double)pos[t];
+        for (int i = 0; i < half; i++) {
+            const float cv = (float)std::cos(theta), sv = (float)std::sin(theta);
+            c[(size_t)t*head_dim + i] = c[(size_t)t*head_dim + half + i] = cv;
+            s[(size_t)t*head_dim + i] = s[(size_t)t*head_dim + half + i] = sv;
+            theta *= theta_scale;
+        }
+    }
+    ct.resize(ime_f16_rope_size(rows, head_dim));
+    st.resize(ct.size());
+    ime_f16_rope_tables(ct.data(), st.data(), c.data(), s.data(), rows, 0, head_dim);
+}
+
+bool SmollmVlm::prefix_forward_f16(const float* embs, const float* mask, const int* pos, int seq,
+                                   std::vector<VlmKV>& kv_out) const {
+    const int H = cfg.hidden, QF = cfg.q_full(), KV = cfg.kv_full(), F = cfg.ffn, HD = cfg.head_dim;
+    const float scale = 1.0f/std::sqrt((float)HD);
+    const size_t nh = ime_f16_size(seq, H), nq = ime_f16_size(seq, QF), nk = ime_f16_size(seq, KV),
+                 nf = ime_f16_size(seq, F);
+    avec<uint16_t> h(nh), xn(nh), q(nq), attn(nq), o(nh), g(nf), u(nf);
+    ime_f16_pack(h.data(), embs, seq, H);
+    std::vector<float> ct, st, mt(ime_f16_mask_size(seq, seq));
+    rope_neox_f16_tables(ct, st, pos, seq, HD, cfg.rope_base);
+    ime_f16_mask_tiles(mt.data(), mask, seq, seq);
+
+    kv_out.resize(cfg.n_layers);
+    for (int L = 0; L < cfg.n_layers; L++) {
+        const VlmLayerW& w = layers[L];
+        VlmKV& kv = kv_out[L];
+        kv.k16.resize(nk);
+        kv.v16.resize(nk);
+        const float* lt = ln_tiles.data() + (size_t)(2*L)*H*8;
+        const bool last = L + 1 == cfg.n_layers;
+
+        ime_f16_rmsnorm(xn.data(), h.data(), lt, seq, H, cfg.rms_eps);
+        const ImeF16Job kvq[3] = {w.k.f16_job(kv.k16.data()), w.v.f16_job(kv.v16.data()), w.q.f16_job(q.data())};
+        ime_f16_linear(kvq, last ? 2 : 3, xn.data(), seq, H);
+        ime_f16_rope(kv.k16.data(), ct.data(), st.data(), seq, cfg.n_kv, HD);
+        if (last) break;
+        ime_f16_rope(q.data(), ct.data(), st.data(), seq, cfg.n_q, HD);
+        if (!ime_f16_attention_gqa(attn.data(), q.data(), kv.k16.data(), kv.v16.data(), seq, seq,
+                                   cfg.n_q, cfg.n_kv, HD, scale, mt.data())) return false;
+        const ImeF16Job jo = w.o.f16_job(o.data());
+        ime_f16_linear(&jo, 1, attn.data(), seq, QF);
+        ime_f16_add(h.data(), o.data(), seq, H);
+
+        ime_f16_rmsnorm(xn.data(), h.data(), lt + (size_t)H*8, seq, H, cfg.rms_eps);
+        const ImeF16Job gu[2] = {w.gate.f16_job(g.data()), w.up.f16_job(u.data())};
+        ime_f16_linear(gu, 2, xn.data(), seq, H);
+        ime_f16_silu_gate(g.data(), u.data(), seq, F);
+        const ImeF16Job jd = w.down.f16_job(o.data());
+        ime_f16_linear(&jd, 1, g.data(), seq, F);
+        ime_f16_add(h.data(), o.data(), seq, H);
     }
     return true;
 }
