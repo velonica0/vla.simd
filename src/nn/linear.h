@@ -7,6 +7,8 @@
 #pragma once
 #include "../ops/lm_ops.h"
 #include "../hal/common/aligned.h"
+#include "../ops/quant_ops.h"
+#include <initializer_list>
 #include <cstdint>
 #include <vector>
 
@@ -91,6 +93,14 @@ struct Linear {
     bool f16_ok() const { return Wh && !bias_ime.empty() && K%16 == 0; }
     ImeF16Job f16_job(uint16_t* out) const { return {out, Wh, bias_ime.data(), N}; }
 
+    // A layer on a tile tensor is either fp16 (above) or, after init_int8() on
+    // the A100 cores, W8A8 on the integer IME kernel. forward_tiles runs several
+    // layers that share the input x [rows][K] in one pass per precision.
+    bool i8_tile_ok() const { return Wq && !i8_ws_tiles.empty() && K%16 == 0; }
+    bool tile_ok() const { return f16_ok() || i8_tile_ok(); }
+    struct TileJob { const Linear* l; uint16_t* out; };
+    static void forward_tiles(std::initializer_list<TileJob> jobs, const uint16_t* x, int rows);
+
     int N = 0, K = 0;
 
   private:
@@ -108,7 +118,8 @@ struct Linear {
     std::vector<float> bias_ime;        // bias as [N/8][64] tiles (ime_f16_bias_tiles)
     void init_ime_bias();
     std::vector<float> deq;             // owned fp32 dequant of a bf16 checkpoint
-    std::vector<int32_t> packed_i8;   // int32-typed: see packed_i8_words
+    avec<int32_t> packed_i8;          // int32-typed: see packed_i8_words
+    std::vector<float> i8_ws_tiles, i8_bias_tiles;   // wscale and bias as [N/8][64] tiles (int8 on tile tensors)
     std::vector<float> wscale;          // per-output-row weight scale
 };
 

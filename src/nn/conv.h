@@ -5,6 +5,7 @@
  */
 
 #pragma once
+#include "../hal/common/aligned.h"
 #include <cstdint>
 #include <vector>
 
@@ -33,7 +34,7 @@ struct Conv2d {
     const float* bias = nullptr;
     std::vector<float> packed;
     const int8_t* Wq = nullptr;
-    std::vector<int32_t> packed_i8;   // int32-typed: see packed_i8_words
+    avec<int32_t> packed_i8;          // int32-typed: see packed_i8_words
     std::vector<float> wscale;
 };
 

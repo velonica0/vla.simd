@@ -656,6 +656,31 @@ static void test_f16_tiles() {
             }
         expect_close("ime_f16_attention_gqa", got, ref, one, 3e-3);
     }
+    if (ime_f16_i8_ok()) {   // int8 layers on a tile tensor against the same layers on fp32 tensors
+        for (int rows : {50, 96}) {
+            const int K = 96, N1 = 64, N2 = 160;
+            const auto x = round16(rv((size_t)rows*K, -3.f, 3.f), rows, K);
+            const auto w1 = rv((size_t)N1*K, -0.3f, 0.3f), w2 = rv((size_t)N2*K, -0.3f, 0.3f), b1 = rv(N1);
+            nn::Linear l1, l2;
+            l1.init(w1.data(), b1.data(), N1, K, nn::Linear::Role::Gemm);
+            l2.init(w2.data(), nullptr, N2, K, nn::Linear::Role::Gemm);
+            CHECK(l1.init_int8() && l2.init_int8(), "int8 init failed");
+            CHECK(l1.i8_tile_ok() && l2.i8_tile_ok(), "int8 layer refused the tile path");
+            std::vector<float> r1((size_t)rows*N1), r2((size_t)rows*N2), g1(r1.size()), g2(r2.size());
+            l1.forward(r1.data(), x.data(), rows);
+            l2.forward(r2.data(), x.data(), rows);
+            std::vector<uint16_t> xt(ime_f16_size(rows, K)), t1(ime_f16_size(rows, N1)), t2(ime_f16_size(rows, N2));
+            ime_f16_pack(xt.data(), x.data(), rows, K);
+            nn::Linear::forward_tiles({{&l1, t1.data()}, {&l2, t2.data()}}, xt.data(), rows);
+            CHECK(ime_f16_unpack(g1.data(), t1.data(), rows, N1) && ime_f16_unpack(g2.data(), t2.data(), rows, N2),
+                  "ime_f16_linear_i8 produced non-finite values");
+            // identical int8 arithmetic; the tile path only rounds the result to fp16
+            double worst = 0.0;
+            for (size_t i = 0; i < r1.size(); i++) worst = std::max(worst, std::fabs((double)g1[i] - r1[i])/(std::fabs((double)r1[i]) + 1e-2));
+            for (size_t i = 0; i < r2.size(); i++) worst = std::max(worst, std::fabs((double)g2[i] - r2[i])/(std::fabs((double)r2[i]) + 1e-2));
+            CHECK(worst <= 1e-3, "ime_f16_linear_i8 vs dense_linear_i8: %.3e (rows %d)", worst, rows);
+        }
+    }
     {   // A value past fp16's range must be reported, not returned.
         std::vector<float> x(64*32, 1.0f);
         x[100] = 1e6f;

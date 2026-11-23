@@ -115,6 +115,14 @@ bool Linear::init_int8() {
     wscale.resize(N);
     pack_weights_i8(src, (int8_t*)packed_i8.data(), wscale.data(), N, K);
     Wq = (const int8_t*)packed_i8.data();
+    i8_ws_tiles.clear();
+    i8_bias_tiles.clear();
+    if (ime_f16_i8_ok() && N%16 == 0) {
+        i8_ws_tiles.resize((size_t)N*8);
+        i8_bias_tiles.resize((size_t)N*8);
+        ime_f16_bias_tiles(i8_ws_tiles.data(), wscale.data(), N);
+        ime_f16_bias_tiles(i8_bias_tiles.data(), bias, N);
+    }
 
     // The fp32/bf16 panels are dead weight once the int8 path owns forward():
     // drop them (4 or 2 bytes/weight against 1) rather than keep a fallback
@@ -145,6 +153,19 @@ void Linear::init_ime_bias() {
     if (!ime_f16_enabled()) return;
     bias_ime.resize((size_t)N*8);
     ime_f16_bias_tiles(bias_ime.data(), bias, N);
+}
+
+void Linear::forward_tiles(std::initializer_list<TileJob> jobs, const uint16_t* x, int rows) {
+    ImeF16Job fj[4];
+    ImeI8Job ij[4];
+    int nf = 0, ni = 0, K = 0;
+    for (const TileJob& j : jobs) {
+        K = j.l->K;
+        if (j.l->Wq) ij[ni++] = {j.out, j.l->Wq, j.l->i8_ws_tiles.data(), j.l->i8_bias_tiles.data(), j.l->N};
+        else         fj[nf++] = j.l->f16_job(j.out);
+    }
+    if (nf) ime_f16_linear(fj, nf, x, rows, K);
+    if (ni) ime_f16_linear_i8(ij, ni, x, rows, K);
 }
 
 void Linear::forward(float* out, const float* x, int seq) const {

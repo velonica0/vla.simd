@@ -26,8 +26,10 @@
 #include "../arch.h"
 #if TCPU_HAL_RVV && TCPU_RVV_IME_I8
 
+#include "../common/aligned.h"
 #include "../common/env.h"
 #include "../../ops/quant_ops.h"
+#include "../../ops/lm_ops.h"
 #include <riscv_vector.h>
 #include <csetjmp>
 #include <csignal>
@@ -35,6 +37,8 @@
 #include <cstdint>
 #include <cstring>
 #include <cstddef>
+#include <algorithm>
+#include <limits>
 #include <vector>
 #if defined(_OPENMP)
 #include <omp.h>
@@ -238,6 +242,12 @@ void pack_block(int8_t* d, const int8_t* xq, int rows, int Kp4, int M, int KT, s
 
 bool int8_gemm_available() { return tile_m() != 0; }
 
+// The tile-order copy starts on a 128-byte boundary of the buffer (the owners
+// allocate it 128-byte aligned): an A100 load pays per instruction otherwise.
+size_t i8_ime_offset(int N, int K) {
+    return ((size_t)N*i8_kpad(K) + (size_t)N*sizeof(int32_t) + 127) & ~(size_t)127;
+}
+
 size_t i8_ime_bytes(int N, int K) {
     // room for either tile size: KS*KT <= K rounded up to 16
     return (size_t)N*(((size_t)K + 15) & ~(size_t)15);
@@ -259,27 +269,18 @@ void i8_ime_pack(int8_t* dst, const int8_t* Wq, int N, int K) {
     }
 }
 
-void dense_linear_i8_pre(float* out, const int8_t* xq, const float* ascale,
-                         const int8_t* Wq, const float* wscale, const float* bias,
-                         int seq, int N, int K) {
-    const int M = tile_m();
-    if (!M) { dense_linear_i8_ref(out, xq, ascale, Wq, wscale, bias, seq, N, K); return; }
-    const int KT = 2*M, Kp4 = i8_kpad(K), RB = 4*M;
+namespace {
+
+// The blocked GEMM and its epilogue over packed activations A [MB][KS][4][M][KT].
+void i8_core(float* out, const int8_t* A, const float* ascale,
+             const int8_t* Wq, const float* wscale, const float* bias,
+             int seq, int N, int K, int M) {
+    const int KT = 2*M, RB = 4*M;
     const size_t KS = ks_of(K, KT), vl1 = (size_t)M*KT, vlc = (size_t)M*M;
     const int MB = (seq + RB - 1)/RB, NB = N/(2*M);
     // tile-order weights sit after the portable panels and their row sums
-    const int8_t* Wt = Wq + (size_t)N*Kp4 + (size_t)N*sizeof(int32_t);
+    const int8_t* Wt = Wq + i8_ime_offset(N, K);
     const size_t astep = KS*4*vl1, wstep = KS*2*vl1;
-
-    static thread_local std::vector<int8_t> at;
-    if (at.size() < (size_t)MB*astep) at.resize((size_t)MB*astep);
-    int8_t* A = at.data();
-#if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) if((size_t)seq*K > (size_t)hal::env::omp_min())
-#endif
-    for (int mb=0; mb<MB; mb++)
-        pack_block(A + (size_t)mb*astep, xq + (size_t)mb*RB*Kp4, seq - mb*RB < RB ? seq - mb*RB : RB,
-                   Kp4, M, KT, KS);
 
     // element e = i*M + j of a tile: i is the token row, j the output column
     uint32_t idx_j[64], idx_i[64];
@@ -370,6 +371,192 @@ void dense_linear_i8_pre(float* out, const int8_t* xq, const float* ascale,
                 }
             }
         }
+    }
+}
+
+} // namespace
+
+void dense_linear_i8_pre(float* out, const int8_t* xq, const float* ascale,
+                         const int8_t* Wq, const float* wscale, const float* bias,
+                         int seq, int N, int K) {
+    const int M = tile_m();
+    if (!M) { dense_linear_i8_ref(out, xq, ascale, Wq, wscale, bias, seq, N, K); return; }
+    const int KT = 2*M, Kp4 = i8_kpad(K), RB = 4*M;
+    const size_t KS = ks_of(K, KT), astep = KS*4*(size_t)M*KT;
+    const int MB = (seq + RB - 1)/RB;
+
+    static thread_local avec<int8_t> at;
+    if (at.size() < (size_t)MB*astep) at.resize((size_t)MB*astep);
+    int8_t* A = at.data();
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) if((size_t)seq*K > (size_t)hal::env::omp_min())
+#endif
+    for (int mb=0; mb<MB; mb++)
+        pack_block(A + (size_t)mb*astep, xq + (size_t)mb*RB*Kp4, seq - mb*RB < RB ? seq - mb*RB : RB,
+                   Kp4, M, KT, KS);
+    i8_core(out, A, ascale, Wq, wscale, bias, seq, N, K, M);
+}
+
+// ---- int8 layers inside an fp16 tile-tensor pipeline (A100 cores) ----
+//
+// x16 is an fp16 tile tensor [rows][K] ([rows/32][K/8][4][8][8]); every job is a
+// W8A8 Linear over it that writes an fp16 tile tensor [rows][N]. The rows are
+// quantized once for all jobs, with the per-token absmax scale of
+// quantize_act_i8, straight into the int8 kernel's activation layout
+// [rows/32][K/16][4][8 rows][16 k]: two fp16 tiles side by side make one int8
+// tile. So a layer can be int8 while its neighbours stay fp16, with no fp32
+// tensor in between.
+bool ime_f16_i8_ok() { return tile_m() == 8 && ime_f16_enabled(); }
+
+#if TCPU_RVV_IME
+void* ime_tcm_bytes(size_t* bytes);                       // hal/rvv/ime.cpp
+#else
+static void* ime_tcm_bytes(size_t* bytes) { *bytes = 0; return nullptr; }
+#endif
+
+namespace {
+
+// One 32-row block of an fp16 tile tensor -> the int8 kernel's activation block
+// d [KS][4][8 rows][16 k], with the rows' scales as tiles sc [4][8 rows][8].
+void quant_block(int8_t* d, float* sc, const _Float16* xb, int K8, size_t KS) {
+    for (int t=0; t<4; t++) {
+        // 8 rows: tiles [8 rows][8 k] at a stride of one slab (256 fp16)
+        const _Float16* p = xb + (size_t)t*64;
+        float* sc8 = sc + (size_t)t*64;
+        alignas(128) float tile[64];
+        alignas(128) int8_t q0[64], q1[64];
+        vfloat16m1_t mx = __riscv_vfmv_v_f_f16m1((_Float16)0.0f, 64);
+        for (int k8=0; k8<K8; k8++)
+            mx = __riscv_vfmax_vv_f16m1(mx, __riscv_vfabs_v_f16m1(__riscv_vle16_v_f16m1(p + (size_t)k8*256, 64), 64), 64);
+        __riscv_vse32_v_f32m2(tile, __riscv_vfwcvt_f_f_v_f32m2(mx, 64), 64);
+        for (int r=0; r<8; r++) {
+            float amax = 0.0f;
+            for (int c=0; c<8; c++) amax = tile[r*8 + c] > amax ? tile[r*8 + c] : amax;
+            const float s1 = amax > 0.0f ? std::max(amax/127.0f, std::numeric_limits<float>::min()) : 1.0f;
+            const float inv = 1.0f/s1;
+            for (int c=0; c<8; c++) { sc8[r*8 + c] = s1; tile[r*8 + c] = inv; }
+        }
+        const vfloat32m2_t inv = __riscv_vle32_v_f32m2(tile, 64);
+        for (size_t ks=0; ks<KS; ks++) {
+            for (int half=0; half<2; half++) {
+                const vint32m2_t i = __riscv_vfcvt_x_f_v_i32m2(__riscv_vfmul_vv_f32m2(
+                    __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(p + (ks*2 + half)*256, 64), 64), inv, 64), 64);
+                const vint16m1_t h16 = __riscv_vnclip_wx_i16m1(i, 0, __RISCV_VXRM_RNU, 64);
+                __riscv_vse8_v_i8mf2(half ? q1 : q0, __riscv_vnclip_wx_i8mf2(h16, 0, __RISCV_VXRM_RNU, 64), 64);
+            }
+            int8_t* dk = d + (ks*4 + t)*128;
+            for (int r=0; r<8; r++) {
+                std::memcpy(dk + r*16, q0 + r*8, 8);
+                std::memcpy(dk + r*16 + 8, q1 + r*8, 8);
+            }
+        }
+    }
+}
+
+// One kernel call over all of K and its epilogue: int32 tiles -> fp16 tiles with
+// fma(acc*wscale, ascale, bias), as dense_linear_i8_ref. The scales and the bias
+// are tiles already, so there are no gathers.
+inline void i8_cell(_Float16* out, const int8_t* a, const float* sc, const ImeI8Job& job, const int8_t* Wt,
+                    int nb, int mb, size_t KS) {
+    alignas(128) int32_t c[8*64];
+    const int N8 = job.N/8;
+    i8_tile(c, a, Wt + (size_t)nb*KS*256, KS, 128, 64, 0);
+    for (int h=0; h<2; h++) {
+        const vfloat32m2_t ws = __riscv_vle32_v_f32m2(job.ws_tiles + ((size_t)nb*2 + h)*64, 64);
+        const vfloat32m2_t bs = __riscv_vle32_v_f32m2(job.bias_tiles + ((size_t)nb*2 + h)*64, 64);
+        for (int t=0; t<4; t++) {
+            const vfloat32m2_t v = __riscv_vfcvt_f_x_v_f32m2(__riscv_vle32_v_i32m2(c + ((size_t)t*2 + h)*64, 64), 64);
+            const vfloat32m2_t f = __riscv_vfmadd_vv_f32m2(__riscv_vfmul_vv_f32m2(v, ws, 64),
+                __riscv_vle32_v_f32m2(sc + (size_t)t*64, 64), bs, 64);
+            __riscv_vse16_v_f16m1(out + (((size_t)mb*N8 + nb*2 + h)*4 + t)*64, __riscv_vfncvt_f_f_w_f16m1(f, 64), 64);
+        }
+    }
+}
+
+} // namespace
+
+void ime_f16_linear_i8(const ImeI8Job* jobs, int n_jobs, const uint16_t* x16, int rows, int K) {
+    const int MB = (rows + 31)/32, K8 = K/8;
+    const size_t KS = (size_t)K/16, astep = KS*4*128, xblk = (size_t)K8*256;
+    const _Float16* x = reinterpret_cast<const _Float16*>(x16);
+#if defined(_OPENMP)
+    const int nt = omp_in_parallel() ? 1 : omp_get_max_threads();
+#else
+    const int nt = 1;
+#endif
+    // As the fp16 tile GEMM: the rows are the reused operand. A thread quantizes
+    // a chunk of row blocks into its TCM block (or, without TCM, a buffer of the
+    // same size) and runs every weight panel over it, so the int8 rows are never
+    // written to or re-read from DRAM. Cells (row block, panel) are split evenly
+    // and statically, block-major, and all threads sweep the panels in the same
+    // order. With fewer row blocks than threads the panels are shared out instead.
+    if (MB >= nt) {
+        int total_nb = 0;
+        for (int j=0; j<n_jobs; j++) total_nb += jobs[j].N/16;
+        auto run = [&](int b0, int bn, int p0, int p1) {
+            static thread_local avec<int8_t> heap;
+            static thread_local avec<float> scs;
+            size_t tb = 0;
+            int8_t* buf = static_cast<int8_t*>(ime_tcm_bytes(&tb));
+            int cap = (int)(tb/astep);
+            if (cap < 1) {
+                cap = std::max(1, (int)(((size_t)384 << 10)/astep));
+                if (heap.size() < (size_t)cap*astep) heap.resize((size_t)cap*astep);
+                buf = heap.data();
+            }
+            if (scs.size() < (size_t)cap*256) scs.resize((size_t)cap*256);
+            for (int c0=b0; c0<b0+bn; c0+=cap) {
+                const int cn = std::min(cap, b0 + bn - c0);
+                for (int i=0; i<cn; i++)
+                    quant_block(buf + (size_t)i*astep, scs.data() + (size_t)i*256, x + (size_t)(c0 + i)*xblk, K8, KS);
+                int base = 0;
+                for (int j=0; j<n_jobs; j++) {
+                    const ImeI8Job& job = jobs[j];
+                    const int NB = job.N/16;
+                    const int nb0 = std::max(p0 - base, 0), nb1 = std::min(p1 - base, NB);
+                    base += NB;
+                    const int8_t* Wt = job.Wq + i8_ime_offset(job.N, K);
+                    _Float16* out = reinterpret_cast<_Float16*>(job.out);
+                    for (int nb=nb0; nb<nb1; nb++)
+                        for (int i=0; i<cn; i++)
+                            i8_cell(out, buf + (size_t)i*astep, scs.data() + (size_t)i*256, job, Wt, nb, c0 + i, KS);
+                }
+            }
+        };
+        const long cells = (long)MB*total_nb;
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(static, 1) num_threads(nt)
+#endif
+        for (int t=0; t<nt; t++) {
+            const long f0 = cells*t/nt, f1 = cells*(t + 1)/nt;
+            int bs = (int)(f0/total_nb), ps = (int)(f0%total_nb);
+            const int be = (int)(f1/total_nb), pe = (int)(f1%total_nb);
+            if (bs == be) { run(bs, 1, ps, pe); continue; }
+            if (ps > 0) { run(bs, 1, ps, total_nb); bs++; }
+            if (be > bs) run(bs, be - bs, 0, total_nb);
+            if (pe > 0) run(be, 1, 0, pe);
+        }
+        return;
+    }
+
+    static thread_local avec<int8_t> at;
+    static thread_local avec<float> asc;
+    if (at.size() < (size_t)MB*astep) at.resize((size_t)MB*astep);
+    if (asc.size() < (size_t)MB*256) asc.resize((size_t)MB*256);
+    int8_t* A = at.data();
+    float* as = asc.data();
+    for (int mb=0; mb<MB; mb++) quant_block(A + (size_t)mb*astep, as + (size_t)mb*256, x + (size_t)mb*xblk, K8, KS);
+    for (int j=0; j<n_jobs; j++) {
+        const ImeI8Job& job = jobs[j];
+        const int NB = job.N/16;
+        const int8_t* Wt = job.Wq + i8_ime_offset(job.N, K);
+        _Float16* out = reinterpret_cast<_Float16*>(job.out);
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(dynamic, 1) collapse(2)
+#endif
+        for (int nb=0; nb<NB; nb++)
+            for (int mb=0; mb<MB; mb++)
+                i8_cell(out, A + (size_t)mb*astep, as + (size_t)mb*256, job, Wt, nb, mb, KS);
     }
 }
 

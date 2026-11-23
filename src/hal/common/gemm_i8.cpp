@@ -32,9 +32,11 @@ namespace tcpu {
 #if TCPU_HAL_RVV && TCPU_RVV_IME_I8
 // src/hal/rvv/gemm_i8.cpp: the vmadot kernel keeps a tile-order copy of the
 // quantized weights after the row-sum table.
+size_t i8_ime_offset(int N, int K);
 size_t i8_ime_bytes(int N, int K);
 void i8_ime_pack(int8_t* dst, const int8_t* Wq, int N, int K);
 #else
+static size_t i8_ime_offset(int N, int K) { return (size_t)N*((K+3) & ~3) + (size_t)N*sizeof(int32_t); }
 static size_t i8_ime_bytes(int, int) { return 0; }
 static void i8_ime_pack(int8_t*, const int8_t*, int, int) {}
 #endif
@@ -47,7 +49,7 @@ static size_t i8_panel_bytes(int N, int K) { return (size_t)N*i8_kpad(K); }
 
 size_t packed_i8_words(int N, int K) {
     // panel bytes are a multiple of 4
-    return (i8_panel_bytes(N, K) + (size_t)N*sizeof(int32_t) + i8_ime_bytes(N, K) + 3)/sizeof(int32_t);
+    return (i8_ime_offset(N, K) + i8_ime_bytes(N, K) + 3)/sizeof(int32_t);
 }
 
 const int32_t* i8_rowsums(const int8_t* Wq, int N, int K) {
@@ -98,7 +100,7 @@ void pack_weights_i8(const float* W, int8_t* Wq, float* wscale, int N, int K) {
         }
         rowsum[n] = sum;   // padding lanes are zero, so they do not contribute
     }
-    i8_ime_pack((int8_t*)(rowsum + N), Wq, N, K);
+    i8_ime_pack(Wq + i8_ime_offset(N, K), Wq, N, K);
 }
 
 #if TCPU_ISA_ARM
@@ -348,5 +350,10 @@ void dense_linear_i8_pre(float* out, const int8_t* xq, const float* ascale,
     dense_linear_i8_ref(out, xq, ascale, Wq, wscale, bias, seq, N, K);
 }
 #endif // no int8 kernel on this backend
+
+#if !(TCPU_HAL_RVV && TCPU_RVV_IME_I8)
+bool ime_f16_i8_ok() { return false; }
+void ime_f16_linear_i8(const ImeI8Job*, int, const uint16_t*, int, int) { std::abort(); }
+#endif
 
 } // namespace tcpu

@@ -144,8 +144,8 @@ bool Dinov3Vision::load(const std::string& dir, int img_size) {
     // IME2 fp16 tile tensors through the layers when every Linear is on IME tiles.
     f16 = ime_f16_enabled() && H%16 == 0 && I%16 == 0 && hd%16 == 0 && hd <= 256;
     for (const Dinov3Layer& l : layers)
-        f16 = f16 && l.wq.f16_ok() && l.wk.f16_ok() && l.wv.f16_ok() && l.wo.f16_ok() &&
-              l.up.f16_ok() && l.down.f16_ok();
+        f16 = f16 && l.wq.tile_ok() && l.wk.tile_ok() && l.wv.tile_ok() && l.wo.tile_ok() &&
+              l.up.tile_ok() && l.down.tile_ok();
     if (f16) {
         const size_t n = (size_t)H*8;
         ln_tiles.resize(layers.size()*4*n);
@@ -219,8 +219,7 @@ bool Dinov3Vision::encode_f16(int B) const {
         ime_f16_layernorm(h16.data(), x16.data(), lt, lt + n, B*TP, H, cfg.ln_eps);
         vp.toc(vp.ln);
         vp.tic();
-        const ImeF16Job qkv[3] = {l.wq.f16_job(q16.data()), l.wk.f16_job(k16.data()), l.wv.f16_job(v16.data())};
-        ime_f16_linear(qkv, 3, h16.data(), B*TP, H);
+        nn::Linear::forward_tiles({{&l.wq, q16.data()}, {&l.wk, k16.data()}, {&l.wv, v16.data()}}, h16.data(), B*TP);
         vp.toc(vp.qkv);
         vp.tic();
         for (int w = 0; w < B; w++) {
@@ -236,8 +235,7 @@ bool Dinov3Vision::encode_f16(int B) const {
         }
         vp.toc(vp.attn);
         vp.tic();
-        const ImeF16Job proj = l.wo.f16_job(h16.data());
-        ime_f16_linear(&proj, 1, a16.data(), B*TP, H);
+        nn::Linear::forward_tiles({{&l.wo, h16.data()}}, a16.data(), B*TP);
         vp.toc(vp.proj);
         vp.tic();
         ime_f16_add(x16.data(), h16.data(), B*TP, H);
@@ -247,15 +245,13 @@ bool Dinov3Vision::encode_f16(int B) const {
         ime_f16_layernorm(h16.data(), x16.data(), lt + 2*n, lt + 3*n, B*TP, H, cfg.ln_eps);
         vp.toc(vp.ln);
         vp.tic();
-        const ImeF16Job up = l.up.f16_job(ff16.data());
-        ime_f16_linear(&up, 1, h16.data(), B*TP, H);
+        nn::Linear::forward_tiles({{&l.up, ff16.data()}}, h16.data(), B*TP);
         vp.toc(vp.mlp);
         vp.tic();
         ime_f16_gelu_erf(ff16.data(), B*TP, I);
         vp.toc(vp.gelu);
         vp.tic();
-        const ImeF16Job down = l.down.f16_job(h16.data());
-        ime_f16_linear(&down, 1, ff16.data(), B*TP, I);
+        nn::Linear::forward_tiles({{&l.down, h16.data()}}, ff16.data(), B*TP);
         vp.toc(vp.mlp);
         vp.tic();
         ime_f16_add(x16.data(), h16.data(), B*TP, H);

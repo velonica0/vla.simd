@@ -162,7 +162,7 @@ bool ActionExpert::load(const std::string& dir) {
           cfg.head_dim%16 == 0 && cfg.head_dim <= 256;
     for (ExpertLayerW& w : layers)
         for (nn::Linear* l : {&w.q, &w.k, &w.v, &w.o, &w.gate, &w.up, &w.down})
-            f16 = f16 && l->f16_ok();
+            f16 = f16 && l->tile_ok();
     ln_tiles.clear();
     if (f16) {
         at1_l.init(flow.at1_w, flow.at1_b, EH, 2*EH, Role::Gemm);
@@ -475,9 +475,8 @@ bool ActionExpert::denoise_f16(const std::vector<VlmKV>& kv, int n_prefix, const
         } else {
             Kt[L].resize(npk);
             Vt[L].resize(npk);
-            const ImeF16Job jk = layers[L].k.f16_job(Kt[L].data()), jv = layers[L].v.f16_job(Vt[L].data());
-            ime_f16_linear(&jk, 1, kv[L].k16.data(), n_prefix, KV);
-            ime_f16_linear(&jv, 1, kv[L].v16.data(), n_prefix, KV);
+            nn::Linear::forward_tiles({{&layers[L].k, Kt[L].data()}}, kv[L].k16.data(), n_prefix);
+            nn::Linear::forward_tiles({{&layers[L].v, Vt[L].data()}}, kv[L].v16.data(), n_prefix);
         }
     }
 
@@ -504,8 +503,7 @@ bool ActionExpert::denoise_f16(const std::vector<VlmKV>& kv, int n_prefix, const
             P.toc(P.norm);
             if (w.is_self_attn) {
                 P.tic();
-                const ImeF16Job qkv[3] = {w.q.f16_job(q.data()), w.k.f16_job(Kt[L].data()), w.v.f16_job(Vt[L].data())};
-                ime_f16_linear(qkv, 3, hn.data(), C, EH);
+                nn::Linear::forward_tiles({{&w.q, q.data()}, {&w.k, Kt[L].data()}, {&w.v, Vt[L].data()}}, hn.data(), C);
                 P.toc(P.qkv);
                 P.tic();
                 ime_f16_rope(q.data(), ct_full.data(), st_full.data(), C, cfg.n_q, HD);
@@ -517,8 +515,7 @@ bool ActionExpert::denoise_f16(const std::vector<VlmKV>& kv, int n_prefix, const
                 P.toc(P.attn);
             } else {
                 P.tic();
-                const ImeF16Job jq = w.q.f16_job(q.data());
-                ime_f16_linear(&jq, 1, hn.data(), C, EH);
+                nn::Linear::forward_tiles({{&w.q, q.data()}}, hn.data(), C);
                 P.toc(P.qkv);
                 P.tic();
                 ime_f16_rope(q.data(), ct_reb.data(), st_reb.data(), C, cfg.n_q, HD);
@@ -529,8 +526,7 @@ bool ActionExpert::denoise_f16(const std::vector<VlmKV>& kv, int n_prefix, const
                 P.toc(P.attn);
             }
             P.tic();
-            const ImeF16Job jo = w.o.f16_job(o.data());
-            ime_f16_linear(&jo, 1, attn.data(), C, QF);
+            nn::Linear::forward_tiles({{&w.o, o.data()}}, attn.data(), C);
             P.toc(P.proj);
             P.tic();
             ime_f16_add(h.data(), o.data(), C, EH);
@@ -540,15 +536,13 @@ bool ActionExpert::denoise_f16(const std::vector<VlmKV>& kv, int n_prefix, const
             ime_f16_rmsnorm(hn.data(), h.data(), lt + (size_t)EH*8, C, EH, cfg.rms_eps);
             P.toc(P.norm);
             P.tic();
-            const ImeF16Job gu[2] = {w.gate.f16_job(g.data()), w.up.f16_job(u.data())};
-            ime_f16_linear(gu, 2, hn.data(), C, EH);
+            nn::Linear::forward_tiles({{&w.gate, g.data()}, {&w.up, u.data()}}, hn.data(), C);
             P.toc(P.mlp);
             P.tic();
             ime_f16_silu_gate(g.data(), u.data(), C, EF);
             P.toc(P.silu);
             P.tic();
-            const ImeF16Job jd = w.down.f16_job(o.data());
-            ime_f16_linear(&jd, 1, g.data(), C, EF);
+            nn::Linear::forward_tiles({{&w.down, o.data()}}, g.data(), C);
             P.toc(P.mlp);
             P.tic();
             ime_f16_add(h.data(), o.data(), C, EH);

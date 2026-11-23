@@ -5,6 +5,9 @@
  */
 
 #include "turbovla_model.h"
+#include "hal/common/env.h"
+#include <algorithm>
+#include <cstdio>
 #include "models/arena.h"
 #include "nn/encoder.h"
 #include "io/files.h"
@@ -86,6 +89,31 @@ bool TurboVlaModel::load(const std::string& dir) {
     }
 
     if (!vision.load(dir, cfg.img)) return false;
+    {
+        // TURBOVLA_INT8: W8A8 for groups of the vision encoder's GEMMs (1 = attention
+        // projections, 2 = MLP up, 4 = MLP down), in layers TURBOVLA_INT8_FROM ..
+        // TURBOVLA_INT8_TO (default all). A layer the CPU has no int8 kernel for
+        // stays as it is. On the K3's A100 cores an int8 layer still runs inside
+        // the fp16 tile-tensor path.
+        static const int mask = hal::env::int_env("TURBOVLA_INT8", 0);
+        if (mask) {
+            const int from = hal::env::int_env("TURBOVLA_INT8_FROM", 0);
+            const int to = hal::env::int_env("TURBOVLA_INT8_TO", (int)vision.layers.size() - 1);
+            int n = 0;
+            for (int L = std::max(from, 0); L <= to && L < (int)vision.layers.size(); L++) {
+                Dinov3Layer& l = vision.layers[L];
+                if (mask & 1) {
+                    n += l.wq.init_int8();
+                    n += l.wk.init_int8();
+                    n += l.wv.init_int8();
+                    n += l.wo.init_int8();
+                }
+                if (mask & 2) n += l.up.init_int8();
+                if (mask & 4) n += l.down.init_int8();
+            }
+            std::fprintf(stderr, "[turbovla] int8 GEMMs: %d (TURBOVLA_INT8=%d, layers %d-%d)\n", n, mask, from, to);
+        }
+    }
     if (!fusion.load(dir)) return false;
     if (!text.load(dir, fusion.cfg.hidden)) return false;
     if (!head.load(dir)) return false;

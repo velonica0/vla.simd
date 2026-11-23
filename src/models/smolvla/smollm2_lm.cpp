@@ -84,8 +84,8 @@ bool SmollmVlm::load(const std::string& dir) {
     f16 = ime_f16_enabled() && hal::env::ime_f16_lm() && H%16 == 0 && F%16 == 0 && KV%16 == 0 &&
           cfg.head_dim%16 == 0 && cfg.head_dim <= 256;
     for (const VlmLayerW& w : layers)
-        f16 = f16 && w.q.f16_ok() && w.k.f16_ok() && w.v.f16_ok() && w.o.f16_ok() &&
-              w.gate.f16_ok() && w.up.f16_ok() && w.down.f16_ok();
+        f16 = f16 && w.q.tile_ok() && w.k.tile_ok() && w.v.tile_ok() && w.o.tile_ok() &&
+              w.gate.tile_ok() && w.up.tile_ok() && w.down.tile_ok();
     ln_tiles.clear();
     if (f16) {
         ln_tiles.resize((size_t)NL*2*H*8);
@@ -138,23 +138,20 @@ bool SmollmVlm::prefix_forward_f16(const float* embs, const float* mask, const i
         const bool last = L + 1 == cfg.n_layers;
 
         ime_f16_rmsnorm(xn.data(), h.data(), lt, seq, H, cfg.rms_eps);
-        const ImeF16Job kvq[3] = {w.k.f16_job(kv.k16.data()), w.v.f16_job(kv.v16.data()), w.q.f16_job(q.data())};
-        ime_f16_linear(kvq, last ? 2 : 3, xn.data(), seq, H);
+        if (last) nn::Linear::forward_tiles({{&w.k, kv.k16.data()}, {&w.v, kv.v16.data()}}, xn.data(), seq);
+        else      nn::Linear::forward_tiles({{&w.k, kv.k16.data()}, {&w.v, kv.v16.data()}, {&w.q, q.data()}}, xn.data(), seq);
         ime_f16_rope(kv.k16.data(), ct.data(), st.data(), seq, cfg.n_kv, HD);
         if (last) break;
         ime_f16_rope(q.data(), ct.data(), st.data(), seq, cfg.n_q, HD);
         if (!ime_f16_attention_gqa(attn.data(), q.data(), kv.k16.data(), kv.v16.data(), seq, seq,
                                    cfg.n_q, cfg.n_kv, HD, scale, mt.data())) return false;
-        const ImeF16Job jo = w.o.f16_job(o.data());
-        ime_f16_linear(&jo, 1, attn.data(), seq, QF);
+        nn::Linear::forward_tiles({{&w.o, o.data()}}, attn.data(), seq);
         ime_f16_add(h.data(), o.data(), seq, H);
 
         ime_f16_rmsnorm(xn.data(), h.data(), lt + (size_t)H*8, seq, H, cfg.rms_eps);
-        const ImeF16Job gu[2] = {w.gate.f16_job(g.data()), w.up.f16_job(u.data())};
-        ime_f16_linear(gu, 2, xn.data(), seq, H);
+        nn::Linear::forward_tiles({{&w.gate, g.data()}, {&w.up, u.data()}}, xn.data(), seq);
         ime_f16_silu_gate(g.data(), u.data(), seq, F);
-        const ImeF16Job jd = w.down.f16_job(o.data());
-        ime_f16_linear(&jd, 1, g.data(), seq, F);
+        nn::Linear::forward_tiles({{&w.down, o.data()}}, g.data(), seq);
         ime_f16_add(h.data(), o.data(), seq, H);
     }
     return true;

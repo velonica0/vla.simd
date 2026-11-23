@@ -86,6 +86,15 @@ void dense_linear_i8_pre(float* out, const int8_t* xq, const float* ascale,
                          const int8_t* Wq, const float* wscale, const float* bias,
                          int seq, int N, int K);
 
+// W8A8 Linears inside an fp16 tile-tensor pipeline (ops/lm_ops.h; K3 A100 cores
+// only, ime_f16_i8_ok()). x is an fp16 tile tensor [rows][K], K and every N a
+// multiple of 16; each job writes an fp16 tile tensor [rows][N]. Wq is the
+// layer's pack_weights_i8 buffer; ws_tiles and bias_tiles are its weight scales
+// and bias as ime_f16_bias_tiles tiles. The rows are quantized once for all jobs.
+struct ImeI8Job { uint16_t* out; const int8_t* Wq; const float* ws_tiles; const float* bias_tiles; int N; };
+bool ime_f16_i8_ok();
+void ime_f16_linear_i8(const ImeI8Job* jobs, int n_jobs, const uint16_t* x, int rows, int K);
+
 // Scalar reference for the same call, compiled on every backend. Integer
 // accumulation has no reorder freedom, so a vector kernel must match it exactly;
 // the tests assert that.

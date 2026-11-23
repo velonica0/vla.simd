@@ -943,6 +943,14 @@ inline void spread8(float* tile, const float* in8) {
 
 } // namespace
 
+// This thread's TCM block for the int8 tile GEMM (hal/rvv/gemm_i8.cpp), with its
+// size in bytes; nullptr and 0 without TCM.
+void* ime_tcm_bytes(size_t* bytes) {
+    void* p = tcm_block();
+    *bytes = p ? tcm_words()*2 : 0;
+    return p;
+}
+
 bool ime_f16_enabled() {
 #if TCPU_IME_MT == 4
     static const bool v = ime_available() && hal::env::ime_f16();

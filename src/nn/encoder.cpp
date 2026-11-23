@@ -80,8 +80,8 @@ bool EncoderLayer::prepare_f16() {
     ln_tiles.clear();
     const bool ok = ime_f16_enabled() && gelu == Gelu::Tanh && d%16 == 0 && mlp%16 == 0 &&
                     attn.head_dim%16 == 0 && attn.head_dim <= 256 && attn.heads*attn.head_dim == d &&
-                    attn.wq.f16_ok() && attn.wk.f16_ok() && attn.wv.f16_ok() && attn.wo.f16_ok() &&
-                    w1.f16_ok() && w2.f16_ok() && ln1_s && ln1_b && ln2_s && ln2_b;
+                    attn.wq.tile_ok() && attn.wk.tile_ok() && attn.wv.tile_ok() && attn.wo.tile_ok() &&
+                    w1.tile_ok() && w2.tile_ok() && ln1_s && ln1_b && ln2_s && ln2_b;
     if (!ok) return false;
     const size_t n = (size_t)d*8;
     ln_tiles.resize(4*n);
@@ -107,9 +107,8 @@ void EncoderLayer::forward_f16(uint16_t* x16, int total, Scratch& s, Prof* prof)
     if (prof) prof->toc(prof->ln);
 
     if (prof) prof->tic();
-    const ImeF16Job qkv[3] = {attn.wq.f16_job(s.q16.data()), attn.wk.f16_job(s.k16.data()),
-                              attn.wv.f16_job(s.v16.data())};
-    ime_f16_linear(qkv, 3, s.h16.data(), total, d);
+    nn::Linear::forward_tiles({{&attn.wq, s.q16.data()}, {&attn.wk, s.k16.data()}, {&attn.wv, s.v16.data()}},
+                              s.h16.data(), total);
     if (prof) prof->toc(prof->qkv);
 
     if (prof) prof->tic();
@@ -118,8 +117,7 @@ void EncoderLayer::forward_f16(uint16_t* x16, int total, Scratch& s, Prof* prof)
     if (prof) prof->toc(prof->attn);
 
     if (prof) prof->tic();
-    const ImeF16Job proj = attn.wo.f16_job(s.h16.data());
-    ime_f16_linear(&proj, 1, s.a16.data(), total, d);
+    nn::Linear::forward_tiles({{&attn.wo, s.h16.data()}}, s.a16.data(), total);
     if (prof) prof->toc(prof->proj);
 
     if (prof) prof->tic();
@@ -131,11 +129,9 @@ void EncoderLayer::forward_f16(uint16_t* x16, int total, Scratch& s, Prof* prof)
     if (prof) prof->toc(prof->ln);
 
     if (prof) prof->tic();
-    const ImeF16Job fc1 = w1.f16_job(s.ff16.data());
-    ime_f16_linear(&fc1, 1, s.h16.data(), total, d);
+    nn::Linear::forward_tiles({{&w1, s.ff16.data()}}, s.h16.data(), total);
     ime_f16_gelu_tanh(s.ff16.data(), total, mlp);
-    const ImeF16Job fc2 = w2.f16_job(s.h16.data());
-    ime_f16_linear(&fc2, 1, s.ff16.data(), total, mlp);
+    nn::Linear::forward_tiles({{&w2, s.h16.data()}}, s.ff16.data(), total);
     if (prof) prof->toc(prof->mlp);
 
     if (prof) prof->tic();
