@@ -381,6 +381,7 @@ layers in TurboVLA's DINOv3 encoder:
 | Model | Task 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | Total | Mean request |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | SmolVLA, whole model on tiles | 10 | 12 | 3 | 12 | 1 | 11 | 8 | 1 | 3 | 14 | 75/200 (37.5%) | 1,172 ms |
+| TurboVLA, fp16 | 18 | 20 | 20 | 18 | 20 | 19 | 19 | 18 | 19 | 20 | 191/200 (95.5%) | 213 ms |
 | TurboVLA, `TURBOVLA_INT8=1` | 19 | 20 | 20 | 16 | 19 | 19 | 17 | 20 | 20 | 20 | 190/200 (95.0%) | 207 ms |
 | TurboVLA, `TURBOVLA_INT8=6` | 18 | 20 | 20 | 17 | 20 | 19 | 18 | 20 | 17 | 19 | 188/200 (94.0%) | 202 ms |
 | TurboVLA, `TURBOVLA_INT8=7` | 18 | 20 | 20 | 19 | 20 | 19 | 17 | 20 | 17 | 17 | 187/200 (93.5%) | 194 ms |
@@ -388,10 +389,10 @@ layers in TurboVLA's DINOv3 encoder:
 SmolVLA's 75/200 against 73/200 above shows no loss from the tile path in the language model and
 the expert, and its inference per env step falls from 215 to 148 ms. Its task 6 is from a second
 server start: in the first, the client lost one reply after four episodes (30 s receive timeout;
-no request took more than 1,209 ms on the server). No TurboVLA int8 configuration differs
-significantly from the fp16 run's 191/200 (two-sided Fisher exact test, p = 0.51 for the largest
-gap), and 200 episodes cannot rank the three against each other. TurboVLA fp16 was not rerun on
-this build.
+no request took more than 1,209 ms on the server). TurboVLA in fp16 repeats the earlier build's
+successes on all ten tasks, at 213 ms per request against 254 ms. No int8 configuration differs
+significantly from it (two-sided Fisher exact test, p = 0.51 for the largest gap), and 200
+episodes cannot rank the three against each other.
 
 ### Serving vla.simd to vla.cpp's clients
 
