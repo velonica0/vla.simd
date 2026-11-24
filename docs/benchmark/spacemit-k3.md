@@ -244,6 +244,56 @@ MLP down; `TURBOVLA_INT8_FROM`/`_TO` limit the layers), and `SMOLVLA_INT8` works
 
 Without TCM the last row is 191 ms against 255 ms for fp16.
 
+### Controlled ablation and sustained runs
+
+One build (`297ff0f`, 2026-11-23), each step switched by its runtime knob, 20 timed queries per
+row for TurboVLA and 10 for SmolVLA (LIBERO checkpoint), 5 for the A100 RVV rows. Median ms per
+chunk. The 128-byte operand alignment has no knob and is part of every A100 row.
+
+| Configuration | Knobs beyond `TCPU_IME=1` | TurboVLA, 8 threads | TurboVLA, 4 | SmolVLA, 8 threads | SmolVLA, 4 |
+| --- | --- | --- | --- | --- | --- |
+| X100, RVV FP32 | no IME | 824 | 1,303 | 5,203 | 8,460 |
+| A100, RVV FP32 | no IME | 5,971 | 16,530 | 28,088 | 72,297 |
+| A100, IME2 GEMM | `TCPU_IME_ATTN=0 TCPU_IME_F16=0` | 433 | 626 | 3,078 | 4,481 |
+| + IME2 attention | `TCPU_IME_F16=0` | 297 | 385 | 1,873 | 2,540 |
+| + fp16 tile tensors, vision encoder | `TCPU_IME_F16_LM=0` | 210 | 257 | 1,624 | 2,039 |
+| + tile tensors, language model and expert | none | 213 | 255 | 1,348 | 1,578 |
+| + TCM (full path) | `TCPU_IME_TCM=1` | 150 | 205 | 795 | 1,130 |
+| Full path, LM and expert on FP32 tensors | `TCPU_IME_TCM=1 TCPU_IME_F16_LM=0` | 151 | 202 | 1,079 | 1,618 |
+| Full path, RVV attention | `TCPU_IME_TCM=1 TCPU_IME_ATTN=0` | 204 | 307 | 793 | 1,123 |
+| Tile tensors, no TCM, pinning off | `TCPU_IME_SPREAD=0` | 212 | 255 | 1,346 | 1,598 |
+| Full path, encoder GEMMs in int8 | `TCPU_IME_TCM=1 TURBOVLA_INT8=7` | 137 | 178 | n/a | n/a |
+
+`TCPU_IME_SPREAD=0` changes nothing here: the scheduler already spreads the threads over both
+clusters, so the pinning only matters for a process confined to one cluster. `TCPU_IME_ATTN=0`
+does not affect SmolVLA on the tile path, whose attention has its own kernel.
+
+Sustained, same build, 8 threads with TCM, ten minutes of back-to-back queries each: TurboVLA
+median 149.6 ms over 4,000 queries (p10 148.6, p90 151.4); SmolVLA median 814 ms over 750 queries
+(p10 812, p90 817). No reset; the hottest sensor peaked at 72 °C.
+
+### vla.cpp on the same board
+
+[vla.cpp](https://github.com/VinRobotics/vla.cpp) commit `71cdb09` (llama.cpp tag `b11223`),
+cross-compiled with ggml's CPU backend and RVV, run with its `vla-bench` at 8 threads on the same
+checkpoints and frame sizes; one warm-up and three timed queries per row (five for the first).
+
+| vla.cpp configuration | TurboVLA | SmolVLA (LIBERO checkpoint) |
+| --- | --- | --- |
+| X100, FP32 weights | 2,979 ms | 19.2 s |
+| X100, fp16 weights | 1,721 ms | 11.5 s |
+| X100, BF16 weights, default build | 26.6 s | 155 s |
+| X100, BF16 weights, `GGML_RV_ZVFBFWMA=ON` | 1,720 ms | 11.5 s |
+| A100, FP32 weights | 2,500 ms | not run |
+| A100, fp16 weights | 2,020 ms | 16.9 s |
+| A100, fp16 weights, `GGML_CPU_RISCV64_SPACEMIT=ON` | 1,934 ms | 16.8 s |
+| X100, Q8_0 weights | 3,216 ms | 43.7 s |
+| A100, Q8_0 weights, `GGML_CPU_RISCV64_SPACEMIT=ON` | 19.6 s | 117 s |
+
+llama.cpp's SpacemiT backend has IME2 integer kernels and TCM use, but only for quantized weights
+held in its own buffer type, which vla.cpp's loader does not request; it has no `vfwmadot` kernel.
+vla.cpp's actions on RISC-V were not checked against a reference.
+
 ## ACT INT8 with the IME integer kernel
 
 SpacemiT's IME also has an integer matrix instruction, `vmadot`: an M×M int32 tile accumulates
