@@ -451,7 +451,7 @@ void dense_linear_ime(float* out, const float* x, const uint16_t* Wh, const floa
 // hal/rvv/attn.cpp.
 
 // The softmax numerators of one chunk: pp = 2^15 * exp(scale*sp - rowv) in fp16
-// and, per slab position, their fp32 sum over the chunk's nk8 key groups in acc.
+// and, with Sum, per slab position their fp32 sum over the nk8 key groups in acc.
 // scale*sp - rowv (score minus row max, so <= 0) is formed in fp32; only then is
 // it narrowed, and the exponential runs at fp16's lane count. x near 0 carries
 // the weight and is the part fp16 resolves finely, so the weights of a row move
@@ -459,7 +459,9 @@ void dense_linear_ime(float* out, const float* x, const uint16_t* Wh, const floa
 // keeps every numerator down to exp(-20.4) a normal fp16 number. x is clamped
 // at -20.7, where 2^n's exponent field is 0: blocked (-inf) and padded keys get
 // exactly zero. 2^f is a cubic with relative error 1.0e-04 on [-0.5, 0.5].
-static void softmax_chunk(_Float16* pp, const float* sp, size_t nk8, const float* rowv, float scale, float* acc) {
+template <bool Sum>
+static void softmax_chunk(_Float16* pp, const float* sp, size_t nk8, const float* rowv, float scale, float* acc = nullptr) {
+    (void)acc;
     const size_t SLAB = 256, vl = 128;                // half a slab: f16m2 / f32m4 at VLEN 1024
     const _Float16 L2E = (_Float16)1.44269504f, L2E_LO = (_Float16)(1.44269504088896341 - (double)L2E);
     for (size_t i = 0; i < SLAB; i += vl) {
@@ -480,9 +482,9 @@ static void softmax_chunk(_Float16* pp, const float* sp, size_t nk8, const float
                 __riscv_vsll_vx_i16m2(__riscv_vadd_vx_i16m2(n, 30, vl), 10, vl));
             const vfloat16m2_t e = __riscv_vfmacc_vv_f16m2(p, p, y, vl);      // 2^n (1 + f*y)
             __riscv_vse16_v_f16m2(pp + k8*SLAB + i, e, vl);
-            sum = __riscv_vfwadd_wv_f32m4(sum, e, vl);
+            if constexpr (Sum) sum = __riscv_vfwadd_wv_f32m4(sum, e, vl);
         }
-        __riscv_vse32_v_f32m4(acc + i, sum, vl);
+        if constexpr (Sum) __riscv_vse32_v_f32m4(acc + i, sum, vl);
     }
 }
 
@@ -721,7 +723,7 @@ bool ime_attention(float* out, const float* Q, const float* K, const float* V,
                 }
 
                 // P = 2^15 exp(S - m) -> fp16; slab-wise sums -> running sums.
-                softmax_chunk(pp.data(), sp.data(), nk8, rowv, 1.0f, acc);
+                softmax_chunk<true>(pp.data(), sp.data(), nk8, rowv, 1.0f, acc);
                 for (int r=0; r<QB; r++) {
                     float z = 0.0f;
                     for (int cc=0; cc<8; cc++) z += acc[r*8 + cc];
@@ -1323,6 +1325,59 @@ void ime_f16_rope(uint16_t* x16, const float* ct, const float* st, int rows, int
             }
 }
 
+#if TCPU_IME_MT == 4
+// Per-row values of a query block (running max, shrink factor, weight sum) are
+// kept spread over a slab, [32 rows][8 equal values], the layout they are used in:
+// folding a slab to 32 numbers and spreading them again, in scalar code or with
+// segment loads, costs the A100 more than the attention's two matrix products.
+// The row sums come from the matrix unit in this form (P times a tile of ones).
+//
+// rows_update_max folds the 8 columns of `slab` to each row's max in registers
+// (three swap-and-max rounds), then updates the running max mrow (-inf at first),
+// rowv (the new max, 0 where every key so far is blocked) and alphav =
+// exp(old - new), the factor the earlier chunks' sums shrink by (0 before the
+// first unblocked key).
+static inline void rows_update_max(float* mrow, float* rowv, float* alphav, const float* slab) {
+    const float NINF = -std::numeric_limits<float>::infinity();
+    const vuint32m1_t id = __riscv_vid_v_u32m1(32);
+    const vuint32m1_t s4 = __riscv_vxor_vx_u32m1(id, 4, 32), s2 = __riscv_vxor_vx_u32m1(id, 2, 32),
+                      s1 = __riscv_vxor_vx_u32m1(id, 1, 32);
+    const auto fold = [&](const float* p) {          // 4 rows
+        vfloat32m1_t x = __riscv_vle32_v_f32m1(p, 32);
+        x = __riscv_vfmax_vv_f32m1(x, __riscv_vrgather_vv_f32m1(x, s4, 32), 32);
+        x = __riscv_vfmax_vv_f32m1(x, __riscv_vrgather_vv_f32m1(x, s2, 32), 32);
+        return __riscv_vfmax_vv_f32m1(x, __riscv_vrgather_vv_f32m1(x, s1, 32), 32);
+    };
+    for (size_t i = 0; i < 256; i += 128) {
+        const vfloat32m4_t x = __riscv_vcreate_v_f32m1_f32m4(fold(slab + i), fold(slab + i + 32), fold(slab + i + 64),
+                                                             fold(slab + i + 96));
+        const vfloat32m4_t old = __riscv_vle32_v_f32m4(mrow + i, 128);
+        const vfloat32m4_t m = __riscv_vfmax_vv_f32m4(old, x, 128);
+        const vbool8_t first = __riscv_vmfeq_vf_f32m4_b8(old, NINF, 128);
+        __riscv_vse32_v_f32m4(mrow + i, m, 128);
+        __riscv_vse32_v_f32m4(rowv + i, __riscv_vfmerge_vfm_f32m4(m, 0.0f, __riscv_vmfeq_vf_f32m4_b8(m, NINF, 128), 128), 128);
+        const vfloat32m4_t d = __riscv_vfmerge_vfm_f32m4(__riscv_vfsub_vv_f32m4(old, m, 128), 0.0f, first, 128);
+        __riscv_vse32_v_f32m4(alphav + i, __riscv_vfmerge_vfm_f32m4(exp_ps(d, 128), 0.0f, first, 128), 128);
+    }
+}
+
+// acc <- acc*alphav + c over n slabs.
+static inline void slabs_shrink_add(float* acc, const float* c, const float* alphav, size_t n) {
+    for (size_t i = 0; i < n*256; i += 128)
+        __riscv_vse32_v_f32m4(acc + i, __riscv_vfmacc_vv_f32m4(
+            __riscv_vle32_v_f32m4(c + i, 128), __riscv_vle32_v_f32m4(acc + i, 128),
+            __riscv_vle32_v_f32m4(alphav + i%256, 128), 128), 128);
+}
+
+// The weight operand whose GEMM output is the row sum: one chunk of fp16 ones.
+struct OnesTile {
+    alignas(128) _Float16 v[32*128];
+    OnesTile() { for (_Float16& x : v) x = (_Float16)1.0f; }
+};
+const OnesTile ones_tile;
+
+#endif
+
 bool ime_f16_attention(uint16_t* out16, const uint16_t* q16, const uint16_t* k16, const uint16_t* v16,
                        int rows, int heads, int head_dim, float scale) {
 #if TCPU_IME_MT == 4
@@ -1368,12 +1423,12 @@ bool ime_f16_attention(uint16_t* out16, const uint16_t* q16, const uint16_t* k16
     #pragma omp parallel
 #endif
   {
-    constexpr size_t KC = 128;                            // keys per chunk (multiple of 16)
+    constexpr size_t KC = 256;                            // keys per chunk (multiple of 16)
     const size_t KC8 = KC/8;
     avec<_Float16> pp(KC8*SLAB), kv_heap;
-    std::vector<float> sp(KC8*SLAB), oacc(NBD*2*SLAB);
-    alignas(128) float acc[256], rowv[256], alphav[512], c[512], ilv[256];
-    float mrow[32], lrow[32], alpha[32];
+    avec<float> sp(KC8*SLAB), oacc(NBD*2*SLAB);
+    alignas(128) float acc[256], rowv[256], alphav[256], c[512], ilv[256];
+    alignas(128) float mrow[256], lrow[256];
     const vuint16m1_t vtidx = __riscv_vle16_v_u16m1(tidx, 64);
     _Float16* kp = tcm_block();
     if (!kp || kp_n + vt_n > tcm_words()) {
@@ -1387,10 +1442,10 @@ bool ime_f16_attention(uint16_t* out16, const uint16_t* q16, const uint16_t* k16
     for (int h=0; h<heads; h++)
         for (int part=0; part<parts; part++) {
             // K tile pair (nb, k8): halves are key tiles 2nb and 2nb+1, whole tile copies.
-            for (size_t kt=0; kt<SKP/8; kt++)
+            for (size_t kt=0; kt<SKP/8; kt+=2)
                 for (size_t k8=0; k8<K8q; k8++)
-                    __riscv_vse16_v_f16m1(kp + ((kt/2)*K8q + k8)*128 + (kt%2)*64,
-                        __riscv_vle16_v_f16m1(k + (((kt/4)*D8 + h*K8q + k8)*4 + kt%4)*64, 64), 64);
+                    __riscv_vse16_v_f16m2(kp + ((kt/2)*K8q + k8)*128,
+                        __riscv_vle16_v_f16m2(k + (((kt/4)*D8 + h*K8q + k8)*4 + kt%4)*64, 128), 128);
             // V^T tile (nb, key group), half hh: the transpose of V's tile (key group, dims).
             for (size_t kg=0; kg<K8p; kg++)
                 for (size_t d8=0; d8<K8q; d8++)
@@ -1401,7 +1456,7 @@ bool ime_f16_attention(uint16_t* out16, const uint16_t* q16, const uint16_t* k16
             const int blk0 = (int)((long)qblocks*part/parts), blk1 = (int)((long)qblocks*(part + 1)/parts);
             for (int blk=blk0; blk<blk1; blk++) {
                 const _Float16* qp = q + ((size_t)blk*D8 + h*K8q)*256;     // [K8q][4][64]
-                for (int r=0; r<32; r++) { mrow[r] = NINF; lrow[r] = 0.0f; }
+                for (int i=0; i<256; i++) { mrow[i] = NINF; lrow[i] = 0.0f; }
                 std::memset(oacc.data(), 0, oacc.size()*sizeof(float));
 
                 for (size_t c0=0; c0<SKP; c0+=KC) {
@@ -1428,50 +1483,28 @@ bool ime_f16_attention(uint16_t* out16, const uint16_t* q16, const uint16_t* k16
                         __riscv_vse32_v_f32m4(acc + i, __riscv_vfmul_vf_f32m4(mx, scale, vl), vl);
                         i += vl;
                     }
-                    for (int r=0; r<32; r++) {
-                        float m = mrow[r];
-                        for (int cc=0; cc<8; cc++) m = acc[r*8 + cc] > m ? acc[r*8 + cc] : m;
-                        alpha[r] = mrow[r] == NINF ? 0.0f : std::exp(mrow[r] - m);
-                        mrow[r] = m;
-                        for (int cc=0; cc<8; cc++) rowv[r*8 + cc] = m;
-                    }
+                    rows_update_max(mrow, rowv, alphav, acc);
 
-                    // P = 2^15 exp(S - m) -> fp16; slab-wise sums -> running sums.
-                    softmax_chunk(pp.data(), sp.data(), nk8, rowv, scale, acc);
-                    for (int r=0; r<32; r++) {
-                        float z = 0.0f;
-                        for (int cc=0; cc<8; cc++) z += acc[r*8 + cc];
-                        lrow[r] = lrow[r]*alpha[r] + z;
-                    }
-                    for (int t=0; t<4; t++)
-                        for (int hh=0; hh<2; hh++)
-                            for (int r=0; r<8; r++)
-                                for (int cc=0; cc<8; cc++) alphav[((t*2 + hh)*8 + r)*8 + cc] = alpha[t*8 + r];
+                    // P = 2^15 exp(S - m) -> fp16; its row sums -> running sums.
+                    softmax_chunk<false>(pp.data(), sp.data(), nk8, rowv, scale);
+                    ime_tile(c, pp.data(), ones_tile.v, nk8, SLAB, 64);
+                    slabs_shrink_add(lrow, c, alphav, 1);
 
-                    // O = O*alpha + P V_chunk, 16 head dims per call.
+                    // O = O*alpha + P V_chunk, 16 head dims per call, kept as two slabs [2][32 rows][8].
                     for (size_t nb=0; nb<NBD; nb++) {
-                        ime_tile(c, pp.data(), vt + (nb*K8p + g0)*128, nk8);
-                        float* o = oacc.data() + nb*2*SLAB;
-                        for (size_t i = 0; i < 2*SLAB;) {
-                            const size_t vl = __riscv_vsetvl_e32m4(2*SLAB - i);
-                            __riscv_vse32_v_f32m4(o + i, __riscv_vfmacc_vv_f32m4(
-                                __riscv_vle32_v_f32m4(c + i, vl), __riscv_vle32_v_f32m4(o + i, vl),
-                                __riscv_vle32_v_f32m4(alphav + i, vl), vl), vl);
-                            i += vl;
-                        }
+                        ime_tile(c, pp.data(), vt + (nb*K8p + g0)*128, nk8, SLAB, 64);
+                        slabs_shrink_add(oacc.data() + nb*2*SLAB, c, alphav, 2);
                     }
                 }
 
                 // out tile (dims nb*16 + hh*8 .., rows t*8 ..) = O / l, narrowed in place.
-                for (int r=0; r<32; r++) {
-                    const float il = 1.0f/lrow[r];
-                    for (int cc=0; cc<8; cc++) ilv[r*8 + cc] = il;
-                }
+                for (size_t i=0; i<SLAB; i+=128)
+                    __riscv_vse32_v_f32m4(ilv + i, __riscv_vfrdiv_vf_f32m4(__riscv_vle32_v_f32m4(lrow + i, 128), 1.0f, 128), 128);
                 for (size_t nb=0; nb<NBD; nb++)
                     for (int t=0; t<4; t++)
                         for (int hh=0; hh<2; hh++) {
                             const vfloat32m2_t o = __riscv_vfmul_vv_f32m2(
-                                __riscv_vle32_v_f32m2(oacc.data() + nb*2*SLAB + (t*2 + hh)*64, 64),
+                                __riscv_vle32_v_f32m2(oacc.data() + (nb*2 + hh)*SLAB + t*64, 64),
                                 __riscv_vle32_v_f32m2(ilv + t*64, 64), 64);
                             __riscv_vse16_v_f16m1(out + (((size_t)blk*D8 + h*K8q + nb*2 + hh)*4 + t)*64,
                                                   __riscv_vfncvt_f_f_w_f16m1(o, 64), 64);
@@ -1623,7 +1656,7 @@ bool ime_f16_attention_gqa(uint16_t* out16, const uint16_t* q16, const uint16_t*
     #pragma omp parallel
 #endif
   {
-    constexpr size_t KC = 128;                            // keys per chunk (multiple of 16)
+    constexpr size_t KC = 256;                            // keys per chunk (multiple of 16)
     const size_t KC8 = KC/8;
     // The expert calls this 320 times per chunk on 50 rows: keep the buffers.
     static thread_local avec<_Float16> pp, kv_heap;
@@ -1632,8 +1665,8 @@ bool ime_f16_attention_gqa(uint16_t* out16, const uint16_t* q16, const uint16_t*
     if (pp.size() < KC8*SLAB) { pp.resize(KC8*SLAB); sp.resize(KC8*SLAB); }
     if (oacc.size() < NBD*2*SLAB) oacc.resize(NBD*2*SLAB);
     if (meanv.size() < (size_t)head_dim) meanv.resize((size_t)head_dim);
-    alignas(128) float acc[256], rowv[256], alphav[512], c[512], ilv[256];
-    float mrow[32], lrow[32], alpha[32];
+    alignas(128) float acc[256], rowv[256], alphav[256], c[512], ilv[256];
+    alignas(128) float mrow[256], lrow[256];
     const vuint16m1_t vtidx = __riscv_vle16_v_u16m1(tidx, 64);
     _Float16* kp = tcm_block();
     if (!kp || kp_n + vt_n > tcm_words()) {
@@ -1647,10 +1680,10 @@ bool ime_f16_attention_gqa(uint16_t* out16, const uint16_t* q16, const uint16_t*
     for (int kvh=0; kvh<n_kv; kvh++)
         for (int part=0; part<parts; part++) {
             // K tile pair (nb, k8): halves are key tiles 2nb and 2nb+1, whole tile copies.
-            for (size_t kt=0; kt<SKP/8; kt++)
+            for (size_t kt=0; kt<SKP/8; kt+=2)
                 for (size_t k8=0; k8<K8q; k8++)
-                    __riscv_vse16_v_f16m1(kp + ((kt/2)*K8q + k8)*128 + (kt%2)*64,
-                        __riscv_vle16_v_f16m1(k + (((kt/4)*D8k + kvh*K8q + k8)*4 + kt%4)*64, 64), 64);
+                    __riscv_vse16_v_f16m2(kp + ((kt/2)*K8q + k8)*128,
+                        __riscv_vle16_v_f16m2(k + (((kt/4)*D8k + kvh*K8q + k8)*4 + kt%4)*64, 128), 128);
             // V^T tile (nb, key group), half hh: the transpose of V's tile (key group, dims).
             for (size_t kg=0; kg<K8p; kg++)
                 for (size_t d8=0; d8<K8q; d8++)
@@ -1665,7 +1698,7 @@ bool ime_f16_attention_gqa(uint16_t* out16, const uint16_t* q16, const uint16_t*
                 const size_t hq = (size_t)kvh*G + gq;
                 const _Float16* qp = q + ((size_t)blk*D8q + hq*K8q)*256;     // [K8q][4][64]
                 const float* mb = mt + (size_t)blk*K8p*SLAB;
-                for (int r=0; r<32; r++) { mrow[r] = NINF; lrow[r] = 0.0f; }
+                for (int i=0; i<256; i++) { mrow[i] = NINF; lrow[i] = 0.0f; }
                 std::memset(oacc.data(), 0, NBD*2*SLAB*sizeof(float));
 
                 for (size_t c0=0; c0<SKP; c0+=KC) {
@@ -1689,54 +1722,34 @@ bool ime_f16_attention_gqa(uint16_t* out16, const uint16_t* q16, const uint16_t*
                         __riscv_vse32_v_f32m4(acc + i, mx, vl);
                         i += vl;
                     }
-                    for (int r=0; r<32; r++) {
-                        float m = mrow[r];
-                        for (int cc=0; cc<8; cc++) m = acc[r*8 + cc] > m ? acc[r*8 + cc] : m;
-                        alpha[r] = mrow[r] == NINF ? 0.0f : std::exp(mrow[r] - m);
-                        mrow[r] = m;
-                        const float ref = m == NINF ? 0.0f : m;   // all blocked so far: P -> 0
-                        for (int cc=0; cc<8; cc++) rowv[r*8 + cc] = ref;
-                    }
+                    rows_update_max(mrow, rowv, alphav, acc);
 
-                    // P = 2^15 exp(S - m) -> fp16; slab-wise sums -> running sums.
-                    softmax_chunk(pp.data(), sp.data(), nk8, rowv, 1.0f, acc);
-                    for (int r=0; r<32; r++) {
-                        float z = 0.0f;
-                        for (int cc=0; cc<8; cc++) z += acc[r*8 + cc];
-                        lrow[r] = lrow[r]*alpha[r] + z;
-                    }
-                    for (int t=0; t<4; t++)
-                        for (int hh=0; hh<2; hh++)
-                            for (int r=0; r<8; r++)
-                                for (int cc=0; cc<8; cc++) alphav[((t*2 + hh)*8 + r)*8 + cc] = alpha[t*8 + r];
+                    // P = 2^15 exp(S - m) -> fp16; its row sums -> running sums.
+                    softmax_chunk<false>(pp.data(), sp.data(), nk8, rowv, 1.0f);
+                    ime_tile(c, pp.data(), ones_tile.v, nk8, SLAB, 64);
+                    slabs_shrink_add(lrow, c, alphav, 1);
 
-                    // O = O*alpha + P V_chunk, 16 head dims per call.
+                    // O = O*alpha + P V_chunk, 16 head dims per call, kept as two slabs [2][32 rows][8].
                     for (size_t nb=0; nb<NBD; nb++) {
-                        ime_tile(c, pp.data(), vt + (nb*K8p + g0)*128, nk8);
-                        float* o = oacc.data() + nb*2*SLAB;
-                        for (size_t i = 0; i < 2*SLAB;) {
-                            const size_t vl = __riscv_vsetvl_e32m4(2*SLAB - i);
-                            __riscv_vse32_v_f32m4(o + i, __riscv_vfmacc_vv_f32m4(
-                                __riscv_vle32_v_f32m4(c + i, vl), __riscv_vle32_v_f32m4(o + i, vl),
-                                __riscv_vle32_v_f32m4(alphav + i, vl), vl), vl);
-                            i += vl;
-                        }
+                        ime_tile(c, pp.data(), vt + (nb*K8p + g0)*128, nk8, SLAB, 64);
+                        slabs_shrink_add(oacc.data() + nb*2*SLAB, c, alphav, 2);
                     }
                 }
 
                 // out tile (dims nb*16 + hh*8 .., rows t*8 ..) = O / l, narrowed in place.
                 bool blocked = false;
-                for (int r=0; r<32; r++) {
-                    const bool bl = mrow[r] == NINF;
-                    blocked = blocked || (bl && blk*32 + r < rows_q);
-                    const float il = bl ? 0.0f : 1.0f/lrow[r];
-                    for (int cc=0; cc<8; cc++) ilv[r*8 + cc] = il;
+                for (size_t i=0; i<SLAB; i+=128) {
+                    const vbool8_t none = __riscv_vmfeq_vf_f32m4_b8(__riscv_vle32_v_f32m4(mrow + i, 128), NINF, 128);
+                    const long at = __riscv_vfirst_m_b8(none, 128);
+                    blocked = blocked || (at >= 0 && blk*32 + (int)(i + (size_t)at)/8 < rows_q);
+                    __riscv_vse32_v_f32m4(ilv + i, __riscv_vfmerge_vfm_f32m4(
+                        __riscv_vfrdiv_vf_f32m4(__riscv_vle32_v_f32m4(lrow + i, 128), 1.0f, 128), 0.0f, none, 128), 128);
                 }
                 for (size_t nb=0; nb<NBD; nb++)
                     for (int t=0; t<4; t++)
                         for (int hh=0; hh<2; hh++) {
                             const vfloat32m2_t o = __riscv_vfmul_vv_f32m2(
-                                __riscv_vle32_v_f32m2(oacc.data() + nb*2*SLAB + (t*2 + hh)*64, 64),
+                                __riscv_vle32_v_f32m2(oacc.data() + (nb*2 + hh)*SLAB + t*64, 64),
                                 __riscv_vle32_v_f32m2(ilv + t*64, 64), 64);
                             __riscv_vse16_v_f16m1(out + (((size_t)blk*D8q + hq*K8q + nb*2 + hh)*4 + t)*64,
                                                   __riscv_vfncvt_f_f_w_f16m1(o, 64), 64);
@@ -1754,7 +1767,7 @@ bool ime_f16_attention_gqa(uint16_t* out16, const uint16_t* q16, const uint16_t*
                         have_mean = true;
                     }
                     for (int r=0; r<32; r++) {
-                        if (mrow[r] != NINF || blk*32 + r >= rows_q) continue;
+                        if (mrow[r*8] != NINF || blk*32 + r >= rows_q) continue;
                         for (int d=0; d<head_dim; d++)
                             out[(((size_t)blk*D8q + hq*K8q + d/8)*4 + r/8)*64 + (r%8)*8 + d%8] = (_Float16)meanv[d];
                     }
