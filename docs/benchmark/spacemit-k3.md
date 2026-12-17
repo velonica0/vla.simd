@@ -12,6 +12,38 @@ succeeds in every episode on the X100 cores, the A100 cores and vla.cpp on a GPU
 SmolVLA on the K3 stays within run-to-run variation of vla.cpp and of the PyTorch reference; see
 [Task success](#task-success-libero).
 
+## Current results (2026-12-17)
+
+These supersede the A100 numbers further down, which are from November builds. Commit `f82aa95`, eight threads, the other
+cluster idle, medians of 30 (TurboVLA) and 12 (SmolVLA) queries; the row without IME has 3.
+
+| Median ms per chunk | TurboVLA | SmolVLA |
+| --- | --- | --- |
+| X100, RVV FP32 | 802.9 | 5,138 |
+| A100, RVV FP32, no IME | 5,991 | 28,337 |
+| A100, `TCPU_IME=1`, GEMM only | 432.6 | 3,078 |
+| + IME2 attention | 292.2 | 1,866 |
+| + fp16 tiles in the vision encoder | 168.3 | 1,227 |
+| + fp16 tiles in the whole model | 140.5 | 871 |
+| + 2 MB pages (`TCPU_HUGE`, on by default) | 123.5 | 860 |
+| **+ TCM (`TCPU_IME_TCM=1`)** | **69.3** | **532** |
+| Full path, `TCPU_HUGE=0` | 77.6 | 538 |
+| Full path, `TURBOVLA_INT8=7` / `SMOLVLA_INT8=23` | 83.2 | 511 |
+
+Ten minutes of back-to-back query pairs per model were bit-identical and ran at the same speed (139.1 ms per pair for
+TurboVLA, 1,076 ms for SmolVLA), with the hottest sensor at 69 C. Largest action difference from FP32 on recorded LIBERO
+requests: 8.1e-4 for TurboVLA and 4.2e-3 for SmolVLA in fp16; 2.0 for SmolVLA with int8 (one gripper command flips).
+
+LIBERO-Long, 20 episodes per task, eight A100 threads with TCM:
+
+| Model and precision | Successes of 20, tasks 0 to 9 | Total | Mean request |
+| --- | --- | --- | --- |
+| TurboVLA, fp16 | 18, 20, 20, 16, 20, 19, 17, 20, 18, 19 | 187/200 | 80 ms |
+| TurboVLA, int8 + fp16 | 18, 20, 20, 19, 19, 19, 18, 20, 17, 20 | 190/200 | 91 ms |
+| SmolVLA, fp16 | 6, 13, 2, 19, 0, 12, 11, 1, 3, 13 | 80/200 | 562 ms |
+| SmolVLA, int8 + fp16 | 5, 11, 5, 15, 0, 9, 12, 1, 3, 14 | 75/200 | 545 ms |
+| SmolVLA, vla.cpp on an RTX 4060 Ti, same checkpoint and settings | 2, 9, 6, 12, 1, 10, 6, 3, 4, 11 | 64/200 | |
+
 ## Test setup
 
 | Item | Value |
