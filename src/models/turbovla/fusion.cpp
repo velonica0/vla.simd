@@ -7,6 +7,7 @@
 #include "fusion.h"
 #include "models/arena.h"
 #include "ops/lm_ops.h"
+#include "hal/common/env.h"
 #include "io/files.h"
 #include <cmath>
 #include <cstddef>
@@ -104,6 +105,7 @@ bool TurboFusion::load(const std::string& dir) {
         const float* ovw = take(D*E); const float* ovb = take(D);
         const float* olw = take(D*E); const float* olb = take(D);
         l.gamma_v = take(D); l.gamma_l = take(D);
+        l.out_v_w = ovw; l.out_v_b = ovb; l.out_l_w = olw; l.out_l_b = olb;
         l.qv.init(qvw, qvbias, cfg.embed, cfg.hidden, Role::Gemm);
         l.ql.init(qlw, qlbias, cfg.embed, cfg.hidden, Role::Gemm);
         l.vv.init(vvw, vvbias, cfg.embed, cfg.hidden, Role::Gemm);
@@ -127,6 +129,128 @@ bool TurboFusion::load(const std::string& dir) {
         l.ff1.init(f1w, f1b, cfg.text_ff, cfg.hidden, Role::Mlp);
         l.ff2.init(f2w, f2b, cfg.hidden, cfg.text_ff, Role::Mlp);
     }
+    prepare_f16();
+    return true;
+}
+
+void TurboFusion::prepare_f16() {
+    f16 = false;
+    const int D = cfg.hidden, E = cfg.embed, V = cfg.vis_dim;
+    const int fhd = cfg.fusion_head_dim(), thd = cfg.text_head_dim();
+    if (!ime_f16_enabled() || !hal::env::ime_f16_fusion() || D%16 || E%16 || V%16 || cfg.vis_mlp%16 ||
+        cfg.text_ff%16 || fhd%16 || fhd > 256 || thd%16 || thd > 256) return;
+    bool ok = vp1.tile_ok() && vp2.tile_ok() && skip.tile_ok();
+
+    // out = norm + gamma*(W a + b): scale row i of W and b by gamma[i] once.
+    using Role = nn::Linear::Role;
+    const size_t per = (size_t)D*E + D;
+    gdata.resize(layers.size()*2*per);
+    for (size_t L = 0; L < layers.size(); L++) {
+        FusionLayer& l = layers[L];
+        for (int side = 0; side < 2; side++) {
+            const float* w = side ? l.out_l_w : l.out_v_w;
+            const float* b = side ? l.out_l_b : l.out_v_b;
+            const float* g = side ? l.gamma_l : l.gamma_v;
+            float* gw = gdata.data() + (L*2 + side)*per;
+            float* gb = gw + (size_t)D*E;
+            for (int i = 0; i < D; i++) {
+                for (int j = 0; j < E; j++) gw[(size_t)i*E + j] = g[i]*w[(size_t)i*E + j];
+                gb[i] = g[i]*b[i];
+            }
+            (side ? l.out_lg : l.out_vg).init(gw, gb, D, E, Role::Gemm);
+        }
+        ok = ok && l.qv.tile_ok() && l.ql.tile_ok() && l.vv.tile_ok() && l.vl.tile_ok() &&
+             l.out_vg.tile_ok() && l.out_lg.tile_ok() && l.text_attn.wq.tile_ok() && l.text_attn.wk.tile_ok() &&
+             l.text_attn.wv.tile_ok() && l.text_attn.wo.tile_ok() && l.ff1.tile_ok() && l.ff2.tile_ok();
+        const size_t n = (size_t)D*8;
+        l.ln_tiles.resize(8*n);
+        const float* src[8] = {l.ln_v_w, l.ln_v_b, l.ln_l_w, l.ln_l_b, l.n1_w, l.n1_b, l.n2_w, l.n2_b};
+        for (int i = 0; i < 8; i++) ime_f16_bias_tiles(l.ln_tiles.data() + i*n, src[i], D);
+    }
+    proj_ln_tiles.resize((size_t)(2*V + 2*D)*8);
+    float* t = proj_ln_tiles.data();
+    ime_f16_bias_tiles(t, in_norm_w, V);
+    ime_f16_bias_tiles(t + (size_t)V*8, in_norm_b, V);
+    ime_f16_bias_tiles(t + (size_t)2*V*8, out_norm_w, D);
+    ime_f16_bias_tiles(t + (size_t)(2*V + D)*8, out_norm_b, D);
+    f16 = ok;
+}
+
+namespace {
+uint16_t* fit(avec<uint16_t>& t, int rows, int K) {
+    const size_t n = ime_f16_size(rows, K);
+    if (t.size() < n) t.resize(n);
+    return t.data();
+}
+} // namespace
+
+bool TurboFusion::project_vision_f16(const float* dino, int rows, float* out) const {
+    const int V = cfg.vis_dim, D = cfg.hidden, M = cfg.vis_mlp;
+    const float* t = proj_ln_tiles.data();
+    uint16_t *x = fit(x16, rows, V), *h = fit(nv16, rows, V), *f = fit(ff16, rows, M);
+    uint16_t *y = fit(dv16, rows, D), *s = fit(av16, rows, D);
+    ime_f16_pack(x, dino, rows, V);
+    ime_f16_layernorm(h, x, t, t + (size_t)V*8, rows, V, cfg.ln_eps);
+    nn::Linear::forward_tiles({{&vp1, f}}, h, rows);
+    ime_f16_gelu_erf(f, rows, M);
+    nn::Linear::forward_tiles({{&vp2, y}}, f, rows);
+    nn::Linear::forward_tiles({{&skip, s}}, x, rows);
+    ime_f16_add(y, s, rows, D);
+    ime_f16_layernorm(s, y, t + (size_t)2*V*8, t + (size_t)(2*V + D)*8, rows, D, cfg.ln_eps);
+    return ime_f16_unpack(out, s, rows, D);
+}
+
+// forward() on tile tensors. kmask (vision -> text) is built by the caller.
+bool TurboFusion::forward_f16(float* visual, int n_vis, float* text, int n_text, const float* text_mask) const {
+    const int D = cfg.hidden, E = cfg.embed, F = cfg.text_ff;
+    const int fh = cfg.fusion_heads, fhd = cfg.fusion_head_dim(), th = cfg.text_heads, thd = cfg.text_head_dim();
+    const float fscale = 1.0f/std::sqrt((float)fhd), tscale = 1.0f/std::sqrt((float)thd);
+    uint16_t *vis = fit(v16, n_vis, D), *txt = fit(l16, n_text, D);
+    uint16_t *nvt = fit(nv16, n_vis, D), *nlt = fit(nl16, n_text, D);
+    uint16_t *qv = fit(qv16, n_vis, E), *ql = fit(ql16, n_text, E), *vv = fit(vv16, n_vis, E), *vl = fit(vl16, n_text, E);
+    uint16_t *a_v = fit(av16, n_vis, E), *a_l = fit(al16, n_text, E), *d_v = fit(dv16, n_vis, D), *d_l = fit(dl16, n_text, D);
+    uint16_t *f = fit(ff16, n_text, F);
+    mt_v.resize(ime_f16_mask_size(n_vis, n_text));
+    mt_l.resize(ime_f16_mask_size(n_text, n_vis));
+    mt_t.resize(ime_f16_mask_size(n_text, n_text));
+    ime_f16_mask_tiles(mt_v.data(), kmask.data(), n_vis, n_text);
+    ime_f16_mask_tiles(mt_l.data(), nullptr, n_text, n_vis);
+    ime_f16_mask_tiles(mt_t.data(), text_mask, n_text, n_text);
+    ime_f16_pack(vis, visual, n_vis, D);
+    ime_f16_pack(txt, text, n_text, D);
+
+    using L_ = nn::Linear;
+    const size_t n = (size_t)D*8;
+    for (const FusionLayer& l : layers) {
+        const float* t = l.ln_tiles.data();
+        ime_f16_layernorm(nvt, vis, t, t + n, n_vis, D, cfg.ln_eps);
+        ime_f16_layernorm(nlt, txt, t + 2*n, t + 3*n, n_text, D, cfg.ln_eps);
+        L_::forward_tiles({{&l.qv, qv}, {&l.vv, vv}}, nvt, n_vis);
+        L_::forward_tiles({{&l.ql, ql}, {&l.vl, vl}}, nlt, n_text);
+        if (!ime_f16_attention_gqa(a_v, qv, ql, vl, n_vis, n_text, fh, fh, fhd, fscale, mt_v.data()) ||
+            !ime_f16_attention_gqa(a_l, ql, qv, vv, n_text, n_vis, fh, fh, fhd, fscale, mt_l.data())) return false;
+        L_::forward_tiles({{&l.out_vg, d_v}}, a_v, n_vis);
+        L_::forward_tiles({{&l.out_lg, d_l}}, a_l, n_text);
+        ime_f16_add(nvt, d_v, n_vis, D);          // normalized residual base
+        std::swap(vis, nvt);
+        ime_f16_add(nlt, d_l, n_text, D);
+        std::swap(txt, nlt);
+
+        // Text layer, post-norm; nlt is free scratch.
+        L_::forward_tiles({{&l.text_attn.wq, ql}, {&l.text_attn.wk, vl}, {&l.text_attn.wv, a_l}}, txt, n_text);
+        if (!ime_f16_attention_gqa(nlt, ql, vl, a_l, n_text, n_text, th, th, thd, tscale, mt_t.data())) return false;
+        L_::forward_tiles({{&l.text_attn.wo, d_l}}, nlt, n_text);
+        ime_f16_add(d_l, txt, n_text, D);
+        ime_f16_layernorm(txt, d_l, t + 4*n, t + 5*n, n_text, D, cfg.ln_eps);
+        L_::forward_tiles({{&l.ff1, f}}, txt, n_text);
+        ime_f16_relu(f, n_text, F);
+        L_::forward_tiles({{&l.ff2, d_l}}, f, n_text);
+        ime_f16_add(d_l, txt, n_text, D);
+        ime_f16_layernorm(txt, d_l, t + 6*n, t + 7*n, n_text, D, cfg.ln_eps);
+    }
+    if (!ime_f16_unpack(nv.data(), vis, n_vis, D) || !ime_f16_unpack(nl.data(), txt, n_text, D)) return false;
+    std::memcpy(visual, nv.data(), (size_t)n_vis*D*sizeof(float));
+    std::memcpy(text, nl.data(), (size_t)n_text*D*sizeof(float));
     return true;
 }
 
@@ -137,18 +261,20 @@ void TurboFusion::project_vision(const float* dino, int n_views, int n_patches,
     if (nv.size() < (size_t)n*V) nv.resize((size_t)n*V);
     if (ff.size() < (size_t)n*M) ff.resize((size_t)n*M);
 
-    layernorm(nv.data(), dino, in_norm_w, in_norm_b, n, V, cfg.ln_eps);
-    vp1.forward(ff.data(), nv.data(), n);
-    gelu_erf(ff.data(), n*M);
-    vp2.forward(visual, ff.data(), n);
-    if (skip.add_ok()) {
-        skip.forward_add(visual, dino, n);
-    } else {
-        if (nl.size() < (size_t)n*D) nl.resize((size_t)n*D);
-        skip.forward(nl.data(), dino, n);
-        for (size_t i = 0; i < (size_t)n*D; i++) visual[i] += nl[i];
+    if (!f16 || !project_vision_f16(dino, n, visual)) {
+        layernorm(nv.data(), dino, in_norm_w, in_norm_b, n, V, cfg.ln_eps);
+        vp1.forward(ff.data(), nv.data(), n);
+        gelu_erf(ff.data(), n*M);
+        vp2.forward(visual, ff.data(), n);
+        if (skip.add_ok()) {
+            skip.forward_add(visual, dino, n);
+        } else {
+            if (nl.size() < (size_t)n*D) nl.resize((size_t)n*D);
+            skip.forward(nl.data(), dino, n);
+            for (size_t i = 0; i < (size_t)n*D; i++) visual[i] += nl[i];
+        }
+        layernorm(visual, visual, out_norm_w, out_norm_b, n, D, cfg.ln_eps);
     }
-    layernorm(visual, visual, out_norm_w, out_norm_b, n, D, cfg.ln_eps);
     std::memcpy(proj_out, visual, (size_t)n*D*sizeof(float));
 
     // + view embedding, broadcast over that view's patches (position_embedding
@@ -192,6 +318,8 @@ void TurboFusion::forward(float* visual, int n_vis, float* text, int n_text,
             for (int i = 0; i < n_vis; i++) kmask[(size_t)i*n_text + j] = m;
         }
     }
+
+    if (f16 && forward_f16(visual, n_vis, text, n_text, text_mask)) return;
 
     for (int L = 0; L < cfg.n_layers; L++) {
         const FusionLayer& l = layers[(size_t)L];

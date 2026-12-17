@@ -144,6 +144,10 @@ bool ime_tcm();
 // prefix and action expert on fp32 tensors between the IME2 kernels (default on).
 bool ime_f16_lm();
 
+// TCPU_IME_F16_FUSION=0: with fp16 tile tensors on, keep TurboVLA's vision
+// projection and fusion stack on fp32 tensors between the IME2 kernels (default on).
+bool ime_f16_fusion();
+
 // TCPU_IME_SPREAD=0: with TCPU_IME=1, do not pin the OpenMP threads. Default on:
 // each thread is pinned to its own A100 core, alternating between the two
 // four-core clusters, because cache-served vector loads share a bandwidth per

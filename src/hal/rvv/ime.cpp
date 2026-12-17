@@ -327,6 +327,19 @@ bool pack_weights_ime_bf16(const uint16_t* Wb16, uint16_t* Wh, int N, int K) {
     return true;
 }
 
+void unpack_weights_ime(const uint16_t* Wh, float* W, int N, int K) {
+    const int K8 = (K+7)/8;
+    const _Float16* s = reinterpret_cast<const _Float16*>(Wh);
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int n=0; n<N; n++) {
+        const int nb = n/16, h = n%16/8, r = n%8;
+        for (int k=0; k<K; k++)
+            W[(size_t)n*K + k] = (float)s[(((size_t)nb*K8 + k/8)*2 + h)*64 + r*8 + k%8];
+    }
+}
+
 void dense_linear_ime(float* out, const float* x, const uint16_t* Wh, const float* bias,
                       int seq, int N, int K) {
     const int K8 = (K+7)/8, MB = (seq + 8*MT - 1)/(8*MT), NB = N/16;
@@ -1174,6 +1187,22 @@ void ime_f16_add(uint16_t* x16, const uint16_t* y16, int rows, int K) {
             const size_t vl = __riscv_vsetvl_e16m8(e - i);
             __riscv_vse16_v_f16m8(x + i, __riscv_vfadd_vv_f16m8(__riscv_vle16_v_f16m8(x + i, vl),
                                                                __riscv_vle16_v_f16m8(y + i, vl), vl), vl);
+            i += vl;
+        }
+    }
+}
+
+void ime_f16_relu(uint16_t* x16, int rows, int K) {
+    const size_t n = ime_f16_size(rows, K), step = 8192;
+    _Float16* x = reinterpret_cast<_Float16*>(x16);
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static)
+#endif
+    for (size_t b=0; b<n; b+=step) {
+        const size_t e = std::min(n, b + step);
+        for (size_t i = b; i < e;) {
+            const size_t vl = __riscv_vsetvl_e16m8(e - i);
+            __riscv_vse16_v_f16m8(x + i, __riscv_vfmax_vf_f16m8(__riscv_vle16_v_f16m8(x + i, vl), (_Float16)0.0f, vl), vl);
             i += vl;
         }
     }

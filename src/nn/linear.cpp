@@ -82,7 +82,7 @@ void Linear::init(const float* W_, const float* bias_, int N_, int K_, Role role
 
 bool Linear::init_int8() {
     if (K <= 0 || K > INT_MAX / (255*127) || !int8_gemm_available() || N%16 != 0) return false;
-    if (!W && !Wp && !Wb && !Wr16) return false;
+    if (!W && !Wp && !Wb && !Wr16 && !Wh) return false;
 
     // The packer wants a plain [N,K] fp32 matrix, but a layer holds whichever
     // representation its init picked: raw fp32 (init), packed bf16 panels or raw
@@ -101,6 +101,9 @@ bool Linear::init_int8() {
                 for (int k=0; k<K; k++)
                     for (int j=0; j<16; j++)
                         tmp[(size_t)(b*16+j)*K+k] = Wp[((size_t)b*K+k)*16+j];
+        } else if (Wh) {
+            // init_bf16 on the A100 cores keeps only the IME tiles.
+            unpack_weights_ime(Wh, tmp.data(), N, K);
         } else {
             // packed panels [N/16][K][16]: element [b][k][j] is W[b*16+j][k]
             for (int b=0; b<N/16; b++)

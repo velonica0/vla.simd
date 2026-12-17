@@ -237,21 +237,26 @@ void TurboVlaModel::predict(const uint8_t* frames, const float* state,
     // then per-channel mean/std). The reference refuses anything but a
     // pre-rotated img x img frame, so there is no resize here either.
     pf.tic();
-    static const std::array<float, 256> rescaled = [] {
-        std::array<float, 256> r{};
-        for (int i = 0; i < 256; i++) r[(size_t)i] = (float)i*(1.0f/255.0f);
-        return r;
-    }();
+    // A pixel has 256 values, so each channel is one table lookup, in row chunks.
+    std::array<std::array<float, 256>, 3> lut;
+    for (int c = 0; c < 3; c++)
+        for (int i = 0; i < 256; i++)
+            lut[(size_t)c][(size_t)i] = ((float)i*(1.0f/255.0f) - cfg.img_mean[c])/cfg.img_std[c];
     tr.pixel_values.resize((size_t)V*3*IMG*IMG);
-    for (int w = 0; w < V; w++) {
-        const uint8_t* src = frames + (size_t)w*IMG*IMG*3;
-        float* dst = tr.pixel_values.data() + (size_t)w*3*IMG*IMG;
-        for (int c = 0; c < 3; c++) {
-            const float m = cfg.img_mean[c], s = cfg.img_std[c];
-            for (int i = 0; i < IMG*IMG; i++)
-                dst[(size_t)c*IMG*IMG + i] = (rescaled[src[(size_t)i*3 + c]] - m)/s;
+    float* const px = tr.pixel_values.data();
+#if defined(_OPENMP)
+    #pragma omp parallel for collapse(2) schedule(static)
+#endif
+    for (int w = 0; w < V; w++)
+        for (int y = 0; y < IMG; y++) {
+            const uint8_t* src = frames + ((size_t)w*IMG + y)*IMG*3;
+            float* dst = px + ((size_t)w*3*IMG + y)*IMG;
+            for (int c = 0; c < 3; c++) {
+                const float* t = lut[(size_t)c].data();
+                float* d = dst + (size_t)c*IMG*IMG;
+                for (int x = 0; x < IMG; x++) d[x] = t[src[(size_t)x*3 + c]];
+            }
         }
-    }
     pf.toc(t_pre);
 
     // encode_views_separately: the views share the tower's weights and never

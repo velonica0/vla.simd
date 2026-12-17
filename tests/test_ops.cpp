@@ -572,6 +572,11 @@ static void test_f16_tiles() {
         ime_f16_gelu_erf(gtile.data(), rows, K);
         CHECK(ime_f16_unpack(got.data(), gtile.data(), rows, K), "ime_f16_gelu_erf produced non-finite values");
         expect_close("ime_f16_gelu_erf", got, std::vector<double>(gref.begin(), gref.end()), one, 2e-3);
+        ime_f16_pack(gtile.data(), x.data(), rows, K);
+        ime_f16_relu(gtile.data(), rows, K);
+        CHECK(ime_f16_unpack(got.data(), gtile.data(), rows, K), "ime_f16_relu produced non-finite values");
+        for (size_t i = 0; i < x.size(); i++) gref[i] = std::max(x[i], 0.0f);
+        expect_close("ime_f16_relu", got, std::vector<double>(gref.begin(), gref.end()), one, 2e-3);
 
         // Rotary embedding on rows [first, rows), 3 heads of 32.
         {
@@ -680,6 +685,27 @@ static void test_f16_tiles() {
             for (size_t i = 0; i < r2.size(); i++) worst = std::max(worst, std::fabs((double)g2[i] - r2[i])/(std::fabs((double)r2[i]) + 1e-2));
             CHECK(worst <= 1e-3, "ime_f16_linear_i8 vs dense_linear_i8: %.3e (rows %d)", worst, rows);
         }
+    }
+    if (ime_f16_i8_ok()) {   // a bf16 layer keeps only IME tiles; int8 must come out as from the fp32 matrix
+        const int N = 48, K = 80, rows = 37;
+        auto w = rv((size_t)N*K, -0.5f, 0.5f);
+        const auto b = rv(N), x = rv((size_t)rows*K);
+        std::vector<uint16_t> wb(w.size());
+        for (size_t i = 0; i < w.size(); i++) {
+            uint32_t u; std::memcpy(&u, &w[i], 4);
+            wb[i] = (uint16_t)(u >> 16);
+            if (std::fabs(bf16_f32(wb[i])) < 6.2e-5f) wb[i] = 0;   // below fp16's normal range
+            w[i] = bf16_f32(wb[i]);
+        }
+        nn::Linear l1, l2;
+        l1.init(w.data(), b.data(), N, K, nn::Linear::Role::Gemm);
+        l2.init_bf16(wb.data(), b.data(), N, K, nn::Linear::Role::Gemm);
+        CHECK(l2.f16_ok(), "init_bf16 did not take the IME path");
+        CHECK(l1.init_int8() && l2.init_int8(), "int8 init failed on an IME bf16 layer");
+        std::vector<float> r1((size_t)rows*N), r2(r1.size());
+        l1.forward(r1.data(), x.data(), rows);
+        l2.forward(r2.data(), x.data(), rows);
+        CHECK(r1 == r2, "int8 from IME tiles differs from int8 from the fp32 matrix");
     }
     {   // A value past fp16's range must be reported, not returned.
         std::vector<float> x(64*32, 1.0f);

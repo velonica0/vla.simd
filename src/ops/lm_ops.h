@@ -138,6 +138,9 @@ bool ime_available();
 size_t ime_packed_size(int N, int K);
 bool pack_weights_ime(const float* W, uint16_t* Wh, int N, int K);
 bool pack_weights_ime_bf16(const uint16_t* Wb16, uint16_t* Wh, int N, int K);
+// The packed tiles back to a plain fp32 [N,K] matrix (the weights as fp16 holds
+// them), for a layer whose source matrix is gone (Linear::init_int8).
+void unpack_weights_ime(const uint16_t* Wh, float* W, int N, int K);
 void dense_linear_ime(float* out, const float* x, const uint16_t* Wh, const float* bias,
                       int seq, int N, int K);
 
@@ -180,6 +183,7 @@ void ime_f16_layernorm(uint16_t* out, const uint16_t* x, const float* w_tiles, c
 void ime_f16_add(uint16_t* x, const uint16_t* y, int rows, int K);
 void ime_f16_gelu_tanh(uint16_t* x, int rows, int K);
 void ime_f16_gelu_erf(uint16_t* x, int rows, int K);
+void ime_f16_relu(uint16_t* x, int rows, int K);
 // Rotary embedding on x [rows][heads*head_dim] (head_dim a multiple of 16), per
 // head and pair (d, d + head_dim/2): a' = a*cos[d] - b*sin[d], b' = b*cos[d+half]
 // + a*sin[d+half]. The tables (ime_f16_rope_size floats each) are built once

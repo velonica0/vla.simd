@@ -84,6 +84,7 @@ bool ime_available() { return false; }
 size_t ime_packed_size(int, int) { return 0; }
 bool pack_weights_ime(const float*, uint16_t*, int, int) { std::abort(); }
 bool pack_weights_ime_bf16(const uint16_t*, uint16_t*, int, int) { std::abort(); }
+void unpack_weights_ime(const uint16_t*, float*, int, int) { std::abort(); }
 void dense_linear_ime(float*, const float*, const uint16_t*, const float*, int, int, int) {
     std::abort();
 }
@@ -97,6 +98,7 @@ void ime_f16_layernorm(uint16_t*, const uint16_t*, const float*, const float*, i
 void ime_f16_add(uint16_t*, const uint16_t*, int, int) { std::abort(); }
 void ime_f16_gelu_tanh(uint16_t*, int, int) { std::abort(); }
 void ime_f16_gelu_erf(uint16_t*, int, int) { std::abort(); }
+void ime_f16_relu(uint16_t*, int, int) { std::abort(); }
 size_t ime_f16_rope_size(int, int) { return 0; }
 void ime_f16_rope_tables(float*, float*, const float*, const float*, int, int, int) { std::abort(); }
 void ime_f16_rope(uint16_t*, const float*, const float*, int, int, int) { std::abort(); }
