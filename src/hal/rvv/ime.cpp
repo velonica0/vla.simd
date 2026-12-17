@@ -450,26 +450,40 @@ void dense_linear_ime(float* out, const float* x, const uint16_t* Wh, const floa
 // shared by every head. Masking and the all-blocked-row fallback match
 // hal/rvv/attn.cpp.
 
-// exp(x) for the softmax numerators: x <= 0 (score minus row max) and the
-// result is rounded to fp16 next, so a degree-4 2^f (relative error 6.4e-6
-// on [-17.5, 0], 40x under fp16's half-ulp) replaces exp_ps's Cephes
-// polynomial, at about half the A100 vector instructions. x is clamped at
-// -17.5: exp(-17.5) = 2.5e-8 rounds to an fp16 0, so blocked (-inf) and padded
-// keys still get exactly zero weight; their 2.5e-8 in the fp32 sum is
-// negligible. c1..c4 are the polynomial's coefficients, broadcast by the caller.
-static inline vfloat32m4_t exp_softmax(vfloat32m4_t x, vfloat32m4_t c1, vfloat32m4_t c2,
-                                       vfloat32m4_t c3, vfloat32m4_t c4, size_t vl) {
-    const vfloat32m4_t t = __riscv_vfmul_vf_f32m4(__riscv_vfmax_vf_f32m4(x, -17.5f, vl),
-                                                  1.44269504088896341f, vl);
-    const vint32m4_t n = __riscv_vfcvt_x_f_v_i32m4(t, vl);   // round to nearest
-    const vfloat32m4_t f = __riscv_vfsub_vv_f32m4(t, __riscv_vfcvt_f_x_v_f32m4(n, vl), vl);
-    vfloat32m4_t y = __riscv_vfmadd_vv_f32m4(c4, f, c3, vl);
-    y = __riscv_vfmadd_vv_f32m4(y, f, c2, vl);
-    y = __riscv_vfmadd_vv_f32m4(y, f, c1, vl);
-    y = __riscv_vfmacc_vv_f32m4(__riscv_vfmv_v_f_f32m4(1.0f, vl), y, f, vl);   // 1 + f*y
-    const vfloat32m4_t pow2n = __riscv_vreinterpret_v_i32m4_f32m4(
-        __riscv_vsll_vx_i32m4(__riscv_vadd_vx_i32m4(n, 127, vl), 23, vl));
-    return __riscv_vfmul_vv_f32m4(y, pow2n, vl);
+// The softmax numerators of one chunk: pp = 2^15 * exp(scale*sp - rowv) in fp16
+// and, per slab position, their fp32 sum over the chunk's nk8 key groups in acc.
+// scale*sp - rowv (score minus row max, so <= 0) is formed in fp32; only then is
+// it narrowed, and the exponential runs at fp16's lane count. x near 0 carries
+// the weight and is the part fp16 resolves finely, so the weights of a row move
+// by about fp16's own rounding. The factor 2^15 cancels against the row sum and
+// keeps every numerator down to exp(-20.4) a normal fp16 number. x is clamped
+// at -20.7, where 2^n's exponent field is 0: blocked (-inf) and padded keys get
+// exactly zero. 2^f is a cubic with relative error 1.0e-04 on [-0.5, 0.5].
+static void softmax_chunk(_Float16* pp, const float* sp, size_t nk8, const float* rowv, float scale, float* acc) {
+    const size_t SLAB = 256, vl = 128;                // half a slab: f16m2 / f32m4 at VLEN 1024
+    const _Float16 L2E = (_Float16)1.44269504f, L2E_LO = (_Float16)(1.44269504088896341 - (double)L2E);
+    for (size_t i = 0; i < SLAB; i += vl) {
+        const vfloat32m4_t mv = __riscv_vle32_v_f32m4(rowv + i, vl);
+        const vfloat16m2_t c2 = __riscv_vfmv_v_f_f16m2((_Float16)0.2422109720f, vl);
+        const vfloat16m2_t c1 = __riscv_vfmv_v_f_f16m2((_Float16)0.6932829288f, vl);
+        vfloat32m4_t sum = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        for (size_t k8=0; k8<nk8; k8++) {
+            const vfloat16m2_t x = __riscv_vfmax_vf_f16m2(__riscv_vfncvt_f_f_w_f16m2(
+                __riscv_vfmsub_vf_f32m4(__riscv_vle32_v_f32m4(sp + k8*SLAB + i, vl), scale, mv, vl), vl),
+                (_Float16)-20.7f, vl);
+            const vint16m2_t n = __riscv_vfcvt_x_f_v_i16m2(__riscv_vfmul_vf_f16m2(x, L2E, vl), vl);
+            vfloat16m2_t f = __riscv_vfmsac_vf_f16m2(__riscv_vfcvt_f_x_v_f16m2(n, vl), L2E, x, vl);
+            f = __riscv_vfmacc_vf_f16m2(f, L2E_LO, x, vl);
+            vfloat16m2_t y = __riscv_vfmadd_vf_f16m2(f, (_Float16)0.0550089297f, c2, vl);
+            y = __riscv_vfmul_vv_f16m2(__riscv_vfmadd_vv_f16m2(y, f, c1, vl), f, vl);
+            const vfloat16m2_t p = __riscv_vreinterpret_v_i16m2_f16m2(
+                __riscv_vsll_vx_i16m2(__riscv_vadd_vx_i16m2(n, 30, vl), 10, vl));
+            const vfloat16m2_t e = __riscv_vfmacc_vv_f16m2(p, p, y, vl);      // 2^n (1 + f*y)
+            __riscv_vse16_v_f16m2(pp + k8*SLAB + i, e, vl);
+            sum = __riscv_vfwadd_wv_f32m4(sum, e, vl);
+        }
+        __riscv_vse32_v_f32m4(acc + i, sum, vl);
+    }
 }
 
 bool ime_attention_enabled() {
@@ -706,24 +720,8 @@ bool ime_attention(float* out, const float* Q, const float* K, const float* V,
                     for (int cc=0; cc<8; cc++) rowv[r*8 + cc] = ref;
                 }
 
-                // P = exp(S - m) -> fp16 [nk8][MT][64]; slab-wise sums -> running sums.
-                for (size_t i = 0; i < SLAB;) {
-                    const size_t vl = __riscv_vsetvl_e32m4(SLAB - i);
-                    const vfloat32m4_t mv = __riscv_vle32_v_f32m4(rowv + i, vl);
-                    const vfloat32m4_t c1 = __riscv_vfmv_v_f_f32m4(0.6931280494f, vl);
-                    const vfloat32m4_t c2 = __riscv_vfmv_v_f_f32m4(0.2402367741f, vl);
-                    const vfloat32m4_t c3 = __riscv_vfmv_v_f_f32m4(0.0558702424f, vl);
-                    const vfloat32m4_t c4 = __riscv_vfmv_v_f_f32m4(0.0095902430f, vl);
-                    vfloat32m4_t sum = __riscv_vfmv_v_f_f32m4(0.0f, vl);
-                    for (size_t k8=0; k8<nk8; k8++) {
-                        const vfloat32m4_t e = exp_softmax(__riscv_vfsub_vv_f32m4(
-                            __riscv_vle32_v_f32m4(sp.data() + k8*SLAB + i, vl), mv, vl), c1, c2, c3, c4, vl);
-                        sum = __riscv_vfadd_vv_f32m4(sum, e, vl);
-                        __riscv_vse16_v_f16m2(pp.data() + k8*SLAB + i, __riscv_vfncvt_f_f_w_f16m2(e, vl), vl);
-                    }
-                    __riscv_vse32_v_f32m4(acc + i, sum, vl);
-                    i += vl;
-                }
+                // P = 2^15 exp(S - m) -> fp16; slab-wise sums -> running sums.
+                softmax_chunk(pp.data(), sp.data(), nk8, rowv, 1.0f, acc);
                 for (int r=0; r<QB; r++) {
                     float z = 0.0f;
                     for (int cc=0; cc<8; cc++) z += acc[r*8 + cc];
@@ -1328,7 +1326,7 @@ void ime_f16_rope(uint16_t* x16, const float* ct, const float* st, int rows, int
 bool ime_f16_attention(uint16_t* out16, const uint16_t* q16, const uint16_t* k16, const uint16_t* v16,
                        int rows, int heads, int head_dim, float scale) {
 #if TCPU_IME_MT == 4
-    if (head_dim % 16 != 0 || head_dim > 256 || rows <= 0 || !ime_f16_enabled()) return false;
+    if (head_dim % 16 != 0 || head_dim > 256 || rows <= 0 || !(scale > 0.0f) || !ime_f16_enabled()) return false;
     const size_t SLAB = 256;                              // one 8-key group of a query block, fp32
     const size_t SKP  = ((size_t)rows + 15)/16*16;        // keys padded to a weight tile
     const size_t K8q  = (size_t)head_dim/8;
@@ -1412,20 +1410,22 @@ bool ime_f16_attention(uint16_t* out16, const uint16_t* q16, const uint16_t* k16
                     for (size_t nb=0; nb<kc/16; nb++)
                         ime_tile(sp.data() + nb*2*SLAB, qp, kp + (c0/16 + nb)*K8q*128, K8q, SLAB, 64);
 
-                    // scale (and pad mask); slab-wise max -> per-row chunk max -> running max.
+                    // Pad mask; slab-wise max -> per-row chunk max -> running max. The scores stay
+                    // unscaled in memory: scale (> 0) is applied to the max here and to S below.
                     for (size_t i = 0; i < SLAB;) {
                         const size_t vl = __riscv_vsetvl_e32m4(SLAB - i);
                         vfloat32m4_t mx = __riscv_vfmv_v_f_f32m4(NINF, vl);
                         for (size_t k8=0; k8<nk8; k8++) {
                             float* s = sp.data() + k8*SLAB + i;
-                            vfloat32m4_t x = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(s, vl), scale, vl);
-                            if (g0 + k8 >= kfirst)
+                            vfloat32m4_t x = __riscv_vle32_v_f32m4(s, vl);
+                            if (g0 + k8 >= kfirst) {
                                 x = __riscv_vfadd_vv_f32m4(x, __riscv_vle32_v_f32m4(
                                     padmask + (g0 + k8 - kfirst)*SLAB + i, vl), vl);
-                            __riscv_vse32_v_f32m4(s, x, vl);
+                                __riscv_vse32_v_f32m4(s, x, vl);
+                            }
                             mx = __riscv_vfmax_vv_f32m4(mx, x, vl);
                         }
-                        __riscv_vse32_v_f32m4(acc + i, mx, vl);
+                        __riscv_vse32_v_f32m4(acc + i, __riscv_vfmul_vf_f32m4(mx, scale, vl), vl);
                         i += vl;
                     }
                     for (int r=0; r<32; r++) {
@@ -1436,24 +1436,8 @@ bool ime_f16_attention(uint16_t* out16, const uint16_t* q16, const uint16_t* k16
                         for (int cc=0; cc<8; cc++) rowv[r*8 + cc] = m;
                     }
 
-                    // P = exp(S - m) -> fp16; slab-wise sums -> running sums.
-                    for (size_t i = 0; i < SLAB;) {
-                        const size_t vl = __riscv_vsetvl_e32m4(SLAB - i);
-                        const vfloat32m4_t mv = __riscv_vle32_v_f32m4(rowv + i, vl);
-                        const vfloat32m4_t c1 = __riscv_vfmv_v_f_f32m4(0.6931280494f, vl);
-                        const vfloat32m4_t c2 = __riscv_vfmv_v_f_f32m4(0.2402367741f, vl);
-                        const vfloat32m4_t c3 = __riscv_vfmv_v_f_f32m4(0.0558702424f, vl);
-                        const vfloat32m4_t c4 = __riscv_vfmv_v_f_f32m4(0.0095902430f, vl);
-                        vfloat32m4_t sum = __riscv_vfmv_v_f_f32m4(0.0f, vl);
-                        for (size_t k8=0; k8<nk8; k8++) {
-                            const vfloat32m4_t e = exp_softmax(__riscv_vfsub_vv_f32m4(
-                                __riscv_vle32_v_f32m4(sp.data() + k8*SLAB + i, vl), mv, vl), c1, c2, c3, c4, vl);
-                            sum = __riscv_vfadd_vv_f32m4(sum, e, vl);
-                            __riscv_vse16_v_f16m2(pp.data() + k8*SLAB + i, __riscv_vfncvt_f_f_w_f16m2(e, vl), vl);
-                        }
-                        __riscv_vse32_v_f32m4(acc + i, sum, vl);
-                        i += vl;
-                    }
+                    // P = 2^15 exp(S - m) -> fp16; slab-wise sums -> running sums.
+                    softmax_chunk(pp.data(), sp.data(), nk8, rowv, scale, acc);
                     for (int r=0; r<32; r++) {
                         float z = 0.0f;
                         for (int cc=0; cc<8; cc++) z += acc[r*8 + cc];
@@ -1714,24 +1698,8 @@ bool ime_f16_attention_gqa(uint16_t* out16, const uint16_t* q16, const uint16_t*
                         for (int cc=0; cc<8; cc++) rowv[r*8 + cc] = ref;
                     }
 
-                    // P = exp(S - m) -> fp16; slab-wise sums -> running sums.
-                    for (size_t i = 0; i < SLAB;) {
-                        const size_t vl = __riscv_vsetvl_e32m4(SLAB - i);
-                        const vfloat32m4_t mv = __riscv_vle32_v_f32m4(rowv + i, vl);
-                        const vfloat32m4_t c1 = __riscv_vfmv_v_f_f32m4(0.6931280494f, vl);
-                        const vfloat32m4_t c2 = __riscv_vfmv_v_f_f32m4(0.2402367741f, vl);
-                        const vfloat32m4_t c3 = __riscv_vfmv_v_f_f32m4(0.0558702424f, vl);
-                        const vfloat32m4_t c4 = __riscv_vfmv_v_f_f32m4(0.0095902430f, vl);
-                        vfloat32m4_t sum = __riscv_vfmv_v_f_f32m4(0.0f, vl);
-                        for (size_t k8=0; k8<nk8; k8++) {
-                            const vfloat32m4_t e = exp_softmax(__riscv_vfsub_vv_f32m4(
-                                __riscv_vle32_v_f32m4(sp.data() + k8*SLAB + i, vl), mv, vl), c1, c2, c3, c4, vl);
-                            sum = __riscv_vfadd_vv_f32m4(sum, e, vl);
-                            __riscv_vse16_v_f16m2(pp.data() + k8*SLAB + i, __riscv_vfncvt_f_f_w_f16m2(e, vl), vl);
-                        }
-                        __riscv_vse32_v_f32m4(acc + i, sum, vl);
-                        i += vl;
-                    }
+                    // P = 2^15 exp(S - m) -> fp16; slab-wise sums -> running sums.
+                    softmax_chunk(pp.data(), sp.data(), nk8, rowv, 1.0f, acc);
                     for (int r=0; r<32; r++) {
                         float z = 0.0f;
                         for (int cc=0; cc<8; cc++) z += acc[r*8 + cc];
