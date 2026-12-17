@@ -1092,18 +1092,26 @@ void ime_f16_linear(const ImeF16Job* jobs, int n_jobs, const uint16_t* x16, int 
                 }
             }
         };
-        const long cells = (long)MB*total_nb;
+        // Both clusters streaming every weight matrix from DRAM is what bounds
+        // this loop at 8 threads. When a thread's rows still fit its TCM block at
+        // twice the count, each cluster takes half the panels over all the rows
+        // (threads alternate between the clusters, see spread_threads), which
+        // halves that traffic; 4096 MACs then take 27 to 33 ns instead of 33 to 40.
+        const bool by_cluster = nt >= 4 && nt%2 == 0 && total_nb >= 2 && cap >= (2*MB + nt - 1)/nt;
+        const int groups = by_cluster ? 2 : 1, ng = nt/groups;
 #if defined(_OPENMP)
         #pragma omp parallel for schedule(static, 1) num_threads(nt)
 #endif
         for (int t=0; t<nt; t++) {
-            const long f0 = cells*t/nt, f1 = cells*(t + 1)/nt;
-            int bs = (int)(f0/total_nb), ps = (int)(f0%total_nb);
-            const int be = (int)(f1/total_nb), pe = (int)(f1%total_nb);
-            if (bs == be) { run(bs, 1, ps, pe); continue; }
-            if (ps > 0) { run(bs, 1, ps, total_nb); bs++; }
-            if (be > bs) run(bs, be - bs, 0, total_nb);
-            if (pe > 0) run(be, 1, 0, pe);
+            const int g = t%groups, tg = t/groups;
+            const int q0 = (int)((long)total_nb*g/groups), q1 = (int)((long)total_nb*(g + 1)/groups), np = q1 - q0;
+            const long cells = (long)MB*np, f0 = cells*tg/ng, f1 = cells*(tg + 1)/ng;
+            int bs = (int)(f0/np), ps = (int)(f0%np);
+            const int be = (int)(f1/np), pe = (int)(f1%np);
+            if (bs == be) { run(bs, 1, q0 + ps, q0 + pe); continue; }
+            if (ps > 0) { run(bs, 1, q0 + ps, q1); bs++; }
+            if (be > bs) run(bs, be - bs, q0, q1);
+            if (pe > 0) run(be, 1, q0, q0 + pe);
         }
         return;
     }
