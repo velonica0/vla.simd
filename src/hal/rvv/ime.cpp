@@ -1115,20 +1115,42 @@ void ime_f16_linear(const ImeF16Job* jobs, int n_jobs, const uint16_t* x16, int 
         }
         return;
     }
-    for (int j=0; j<n_jobs; j++) {
-        const ImeF16Job& job = jobs[j];
-        const int N8 = job.N/8, NB = job.N/16;
-        const _Float16* wp = reinterpret_cast<const _Float16*>(job.Wh);
-        _Float16* out = reinterpret_cast<_Float16*>(job.out);
+    // Few rows (the expert's 50, the head's 12): the panels of all jobs, in one
+    // list, are cut into one contiguous run per thread. Each weight is read once,
+    // by one core and in order, which is all DRAM can do for layers this small; a
+    // dynamic schedule over single cells read each panel once per row block and
+    // in no order. The rows, re-read for every panel, are copied to TCM when there
+    // are enough panels to pay for it.
+    int total_nb = 0;
+    for (int j=0; j<n_jobs; j++) total_nb += jobs[j].N/16;
 #if defined(_OPENMP)
-        #pragma omp parallel for schedule(dynamic, 1) collapse(2)
+    #pragma omp parallel for schedule(static, 1)
 #endif
-        for (int nb=0; nb<NB; nb++)
-            for (int mb=0; mb<MB; mb++) {
-                _Float16* o = out + ((size_t)mb*N8 + nb*2)*256;
-                ime_tile16(o, o + 256, x + (size_t)mb*blk, wp + (size_t)nb*K8*128, (size_t)K8,
-                           job.bias_tiles + (size_t)nb*128);
+    for (int t=0; t<nt; t++) {
+        const int p0 = (int)((long)total_nb*t/nt), p1 = (int)((long)total_nb*(t + 1)/nt);
+        const _Float16* src = x;
+        if (cap >= MB && p1 - p0 >= 4) {
+            _Float16* buf = tcm_block();
+            if (buf) {
+                copy16(buf, x, (size_t)MB*blk);
+                src = buf;
             }
+        }
+        int base = 0;
+        for (int j=0; j<n_jobs; j++) {
+            const ImeF16Job& job = jobs[j];
+            const int N8 = job.N/8, NB = job.N/16;
+            const int nb0 = std::max(p0 - base, 0), nb1 = std::min(p1 - base, NB);
+            base += NB;
+            const _Float16* wp = reinterpret_cast<const _Float16*>(job.Wh);
+            _Float16* out = reinterpret_cast<_Float16*>(job.out);
+            for (int nb=nb0; nb<nb1; nb++)
+                for (int mb=0; mb<MB; mb++) {
+                    _Float16* o = out + ((size_t)mb*N8 + nb*2)*256;
+                    ime_tile16(o, o + 256, src + (size_t)mb*blk, wp + (size_t)nb*K8*128, (size_t)K8,
+                               job.bias_tiles + (size_t)nb*128);
+                }
+        }
     }
 #else
     (void)jobs; (void)n_jobs; (void)x16; (void)rows; (void)K;
