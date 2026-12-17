@@ -1053,12 +1053,12 @@ void ime_f16_linear(const ImeF16Job* jobs, int n_jobs, const uint16_t* x16, int 
     const int nt = 1;
 #endif
     // With TCM the rows are the reused operand: a thread copies a chunk of row
-    // blocks into its TCM block and runs weight panels over it. The work, row
-    // blocks x panels (all jobs' panels in one list), is split evenly and
-    // statically: thread i gets a contiguous run of cells in block-major order,
-    // so it owns whole row blocks apart from a shared first and last one, and
-    // all threads sweep the panels in the same order (the A100's L2 is shared by
-    // four cores, so a panel is fetched from DRAM about once per cluster).
+    // blocks into its TCM block and runs weight panels over it. Every thread gets
+    // the same number of whole row blocks and sweeps all panels over them, in the
+    // same order (the A100's L2 is shared by four cores, so a panel is fetched from
+    // DRAM about once per cluster); the blocks left over are run together, their
+    // panels split between the threads. Cutting the work into equal runs of cells
+    // instead gave a thread up to three partial blocks, each a sweep of its own.
     // Without TCM, or with fewer row blocks than threads, the weight panel is
     // the reused operand instead (it fits L1/L2) and the rows are read in place.
     const int cap = (int)(tcm_words()/blk);
@@ -1105,13 +1105,9 @@ void ime_f16_linear(const ImeF16Job* jobs, int n_jobs, const uint16_t* x16, int 
         for (int t=0; t<nt; t++) {
             const int g = t%groups, tg = t/groups;
             const int q0 = (int)((long)total_nb*g/groups), q1 = (int)((long)total_nb*(g + 1)/groups), np = q1 - q0;
-            const long cells = (long)MB*np, f0 = cells*tg/ng, f1 = cells*(tg + 1)/ng;
-            int bs = (int)(f0/np), ps = (int)(f0%np);
-            const int be = (int)(f1/np), pe = (int)(f1%np);
-            if (bs == be) { run(bs, 1, q0 + ps, q0 + pe); continue; }
-            if (ps > 0) { run(bs, 1, q0 + ps, q1); bs++; }
-            if (be > bs) run(bs, be - bs, q0, q1);
-            if (pe > 0) run(be, 1, q0, q0 + pe);
+            const int own = MB/ng, rest = MB%ng;          // whole blocks per thread, blocks left over
+            if (own > 0) run(tg*own, own, q0, q1);
+            if (rest > 0) run(ng*own, rest, q0 + (int)((long)np*tg/ng), q0 + (int)((long)np*(tg + 1)/ng));
         }
         return;
     }
