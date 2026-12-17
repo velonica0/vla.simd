@@ -1217,64 +1217,53 @@ static inline vfloat32m4_t recip(vfloat32m4_t d, size_t vl) {
     return r;
 }
 
-// gelu_tanh's formula, v * sigmoid(2c(v + 0.044715 v^3)), evaluated in fp32.
-void ime_f16_gelu_tanh(uint16_t* x16, int rows, int K) {
-    const size_t n = ime_f16_size(rows, K);
+// Both GELUs as x * (1/2 + x*P(x^2/4.5^2)) with |x| clamped to 4.5 inside the odd
+// part, where it has reached 1/2: a degree-9 P per form, evaluated in fp32. The
+// largest error for |x| <= 8 is 6e-5, at |x| = 4.5, and 1.5e-4 at x = -20. The
+// exponential and reciprocal of the fp32 forms cost over twice as much. vl = 64
+// (m2) keeps all ten coefficients in registers.
+static void gelu_poly(uint16_t* x16, int rows, int K, const float* c) {
+    const size_t n = ime_f16_size(rows, K), step = 4096, vl = 64;
     _Float16* x = reinterpret_cast<_Float16*>(x16);
-    const float c2 = 2.0f*0.7978845608028654f;
-    const size_t step = 4096;
 #if defined(_OPENMP)
     #pragma omp parallel for schedule(static)
 #endif
     for (size_t b=0; b<n; b+=step) {
+        const vfloat32m2_t c0 = __riscv_vfmv_v_f_f32m2(c[0], vl), c1 = __riscv_vfmv_v_f_f32m2(c[1], vl),
+                           c2 = __riscv_vfmv_v_f_f32m2(c[2], vl), c3 = __riscv_vfmv_v_f_f32m2(c[3], vl),
+                           c4 = __riscv_vfmv_v_f_f32m2(c[4], vl), c5 = __riscv_vfmv_v_f_f32m2(c[5], vl),
+                           c6 = __riscv_vfmv_v_f_f32m2(c[6], vl), c7 = __riscv_vfmv_v_f_f32m2(c[7], vl),
+                           c8 = __riscv_vfmv_v_f_f32m2(c[8], vl);
         const size_t e = std::min(n, b + step);
-        for (size_t i = b; i < e;) {
-            const size_t vl = __riscv_vsetvl_e32m4(e - i);
-            const vfloat32m4_t v = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(x + i, vl), vl);
-            const vfloat32m4_t v3 = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vv_f32m4(v, v, vl), v, vl);
-            // exp's argument is capped at 60 so 1 + e stays finite for the reciprocal.
-            const vfloat32m4_t y = __riscv_vfmin_vf_f32m4(
-                __riscv_vfmul_vf_f32m4(__riscv_vfmacc_vf_f32m4(v, 0.044715f, v3, vl), -c2, vl), 60.0f, vl);
-            const vfloat32m4_t d = __riscv_vfadd_vf_f32m4(exp_ps(y, vl), 1.0f, vl);
-            __riscv_vse16_v_f16m2(x + i, __riscv_vfncvt_f_f_w_f16m2(
-                __riscv_vfmul_vv_f32m4(v, recip(d, vl), vl), vl), vl);
-            i += vl;
+        for (size_t i = b; i < e; i += vl) {              // a tile tensor is whole 64-value tiles
+            const vfloat32m2_t v = __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(x + i, vl), vl);
+            const vfloat32m2_t w = __riscv_vfmax_vf_f32m2(__riscv_vfmin_vf_f32m2(v, 4.5f, vl), -4.5f, vl);
+            const vfloat32m2_t t = __riscv_vfmul_vf_f32m2(__riscv_vfmul_vv_f32m2(w, w, vl), 1.0f/20.25f, vl);
+            vfloat32m2_t y = __riscv_vfmadd_vf_f32m2(t, c[9], c8, vl);
+            y = __riscv_vfmadd_vv_f32m2(y, t, c7, vl);
+            y = __riscv_vfmadd_vv_f32m2(y, t, c6, vl);
+            y = __riscv_vfmadd_vv_f32m2(y, t, c5, vl);
+            y = __riscv_vfmadd_vv_f32m2(y, t, c4, vl);
+            y = __riscv_vfmadd_vv_f32m2(y, t, c3, vl);
+            y = __riscv_vfmadd_vv_f32m2(y, t, c2, vl);
+            y = __riscv_vfmadd_vv_f32m2(y, t, c1, vl);
+            y = __riscv_vfmadd_vv_f32m2(y, t, c0, vl);
+            y = __riscv_vfadd_vf_f32m2(__riscv_vfmul_vv_f32m2(y, w, vl), 0.5f, vl);
+            // v - v is 0, or NaN for an inf or NaN input: the clamp must not hide it.
+            y = __riscv_vfmacc_vv_f32m2(__riscv_vfsub_vv_f32m2(v, v, vl), v, y, vl);
+            __riscv_vse16_v_f16m1(x + i, __riscv_vfncvt_f_f_w_f16m1(y, vl), vl);
         }
     }
 }
 
-// gelu_erf's formula (Abramowitz-Stegun 7.1.26 erf), evaluated in fp32.
+void ime_f16_gelu_tanh(uint16_t* x16, int rows, int K) {
+    static const float c[10] = {0.398863137f, -1.34914505f, 4.11651993f, -9.79712772f, 17.9123936f, -24.3872299f, 23.5763206f, -15.1186495f, 5.72141027f, -0.962243021f};
+    gelu_poly(x16, rows, K, c);
+}
+
 void ime_f16_gelu_erf(uint16_t* x16, int rows, int K) {
-    const size_t n = ime_f16_size(rows, K);
-    _Float16* x = reinterpret_cast<_Float16*>(x16);
-    const float inv_sqrt2 = 0.70710678118654752f, p = 0.3275911f;
-    const float a1 = 0.254829592f, a2 = -0.284496736f, a3 = 1.421413741f, a4 = -1.453152027f, a5 = 1.061405429f;
-    const size_t step = 4096;
-#if defined(_OPENMP)
-    #pragma omp parallel for schedule(static)
-#endif
-    for (size_t b=0; b<n; b+=step) {
-        const size_t e = std::min(n, b + step);
-        for (size_t i = b; i < e;) {
-            const size_t vl = __riscv_vsetvl_e32m4(e - i);
-            const vfloat32m4_t v = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(x + i, vl), vl);
-            const vfloat32m4_t z = __riscv_vfmul_vf_f32m4(__riscv_vfabs_v_f32m4(v, vl), inv_sqrt2, vl);
-            const vfloat32m4_t t = recip(
-                __riscv_vfmacc_vf_f32m4(__riscv_vfmv_v_f_f32m4(1.0f, vl), p, z, vl), vl);
-            vfloat32m4_t poly = __riscv_vfmacc_vf_f32m4(__riscv_vfmv_v_f_f32m4(a4, vl), a5, t, vl);
-            poly = __riscv_vfmadd_vv_f32m4(poly, t, __riscv_vfmv_v_f_f32m4(a3, vl), vl);
-            poly = __riscv_vfmadd_vv_f32m4(poly, t, __riscv_vfmv_v_f_f32m4(a2, vl), vl);
-            poly = __riscv_vfmadd_vv_f32m4(poly, t, __riscv_vfmv_v_f_f32m4(a1, vl), vl);
-            poly = __riscv_vfmul_vv_f32m4(poly, t, vl);
-            const vfloat32m4_t ex = exp_ps(__riscv_vfneg_v_f32m4(__riscv_vfmul_vv_f32m4(z, z, vl), vl), vl);
-            const vfloat32m4_t erf_abs = __riscv_vfnmsac_vv_f32m4(__riscv_vfmv_v_f_f32m4(1.0f, vl), poly, ex, vl);
-            const vfloat32m4_t erf = __riscv_vfsgnj_vv_f32m4(erf_abs, v, vl);
-            const vfloat32m4_t y = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(v, 0.5f, vl),
-                                                         __riscv_vfadd_vf_f32m4(erf, 1.0f, vl), vl);
-            __riscv_vse16_v_f16m2(x + i, __riscv_vfncvt_f_f_w_f16m2(y, vl), vl);
-            i += vl;
-        }
-    }
+    static const float c[10] = {0.39882803f, -1.34091902f, 3.99687028f, -9.0701437f, 15.4457245f, -19.2395382f, 16.8099022f, -9.65601349f, 3.24795294f, -0.481552184f};
+    gelu_poly(x16, rows, K, c);
 }
 
 size_t ime_f16_rope_size(int rows, int head_dim) { return (size_t)((rows + 31)/32)*(size_t)(head_dim/8)*256; }
