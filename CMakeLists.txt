@@ -222,6 +222,7 @@ target_link_libraries(tcpu_io PUBLIC vla_flags)
 
 add_library(tcpu_ops STATIC
   src/hal/common/env.cpp
+  src/hal/common/aligned.cpp
   src/hal/common/blas.cpp
   src/hal/common/gemm.cpp
   src/hal/common/gemm_i8.cpp

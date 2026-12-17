@@ -649,6 +649,16 @@ static void test_f16_tiles() {
         CHECK(ime_f16_attention_gqa(zt.data(), xt.data(), kt.data(), vt.data(), rq, rk, nq, nkv, hd, scale, mt.data()),
               "ime_f16_attention_gqa refused");
         CHECK(ime_f16_unpack(got.data(), zt.data(), rq, KQ), "ime_f16_attention_gqa produced non-finite values");
+        {   // new leading keys over a kept pack must equal packing everything again
+            std::vector<uint16_t> pk(ime_f16_kv_size(rk, nkv, hd)), z2(zt.size()), z3(zt.size());
+            CHECK(ime_f16_attention_kv(z2.data(), xt.data(), kt.data(), vt.data(), pk.data(), rk, rq, rk, nq, nkv, hd, scale, mt.data()) &&
+                  z2 == zt, "ime_f16_attention_kv differs from ime_f16_attention_gqa");
+            auto k2 = kt, v2 = vt;
+            for (size_t i = 0; i < ime_f16_size(32, KK); i++) std::swap(k2[i], v2[i]);   // the first 32 key rows
+            CHECK(ime_f16_attention_kv(z2.data(), xt.data(), k2.data(), v2.data(), pk.data(), 32, rq, rk, nq, nkv, hd, scale, mt.data()) &&
+                  ime_f16_attention_gqa(z3.data(), xt.data(), k2.data(), v2.data(), rq, rk, nq, nkv, hd, scale, mt.data()) &&
+                  z2 == z3, "ime_f16_attention_kv with 32 fresh keys differs from a full pack");
+        }
         std::vector<float> minf(mask);
         for (float& m : minf) if (m == BLOCK) m = -INFINITY;
         std::vector<double> ref;

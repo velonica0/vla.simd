@@ -208,6 +208,13 @@ void ime_f16_mask_tiles(float* mt, const float* mask, int rows_q, int rows_k);
 bool ime_f16_attention_gqa(uint16_t* out, const uint16_t* q, const uint16_t* k, const uint16_t* v,
                            int rows_q, int rows_k, int n_q, int n_kv, int head_dim, float scale,
                            const float* mask_tiles);
+// The same with the packed K/V heads kept by the caller (ime_f16_kv_size words):
+// only the first `fresh` key rows are packed from k and v, the others must still
+// be in `pack` from an earlier call with the same k, v and shape.
+size_t ime_f16_kv_size(int rows_k, int n_kv, int head_dim);
+bool ime_f16_attention_kv(uint16_t* out, const uint16_t* q, const uint16_t* k, const uint16_t* v,
+                          uint16_t* pack, int fresh, int rows_q, int rows_k, int n_q, int n_kv, int head_dim,
+                          float scale, const float* mask_tiles);
 
 // Same GEMM, output stored TRANSPOSED: out_t[n*ldo + t] (in-register 8x8 transpose
 // epilogue, masked stores). Produces attention's K^T layout straight from the K

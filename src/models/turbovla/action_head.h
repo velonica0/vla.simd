@@ -5,6 +5,7 @@
  */
 
 #pragma once
+#include "../../hal/common/aligned.h"
 #include "config.h"
 #include "nn/attention.h"
 #include "nn/linear.h"
@@ -57,6 +58,16 @@ struct TurboActionHead {
     void decode(const float* memory, int n_mem, float* actions_norm) const;
 
   private:
+    // decode() on fp16 tile tensors (ops/lm_ops.h) when every layer holds IME
+    // tiles; false, leaving the output alone, when a value left the fp16 range.
+    bool f16 = false;
+    void prepare_f16();
+    bool decode_f16(const float* memory, int n_mem, float* actions_norm) const;
+    std::vector<nn::Linear> mlp_t;           // the hidden layers of `mlp` as tiles
+    std::vector<float> ln_tiles;             // per layer: weight and bias of norm1, norm2, norm3
+    mutable avec<uint16_t> x16, h16, m16, q16, k16, v16, a16, ff16;
+    mutable std::vector<float> mt_self, mt_cross;
+
     mutable nn::Scratch sc;
     mutable std::vector<float> x, h, ff, res;
 };

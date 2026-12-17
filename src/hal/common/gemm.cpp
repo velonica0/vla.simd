@@ -109,6 +109,9 @@ void ime_f16_rmsnorm(uint16_t*, const uint16_t*, const float*, int, int, float) 
 void ime_f16_silu_gate(uint16_t*, const uint16_t*, int, int) { std::abort(); }
 size_t ime_f16_mask_size(int, int) { return 0; }
 void ime_f16_mask_tiles(float*, const float*, int, int) { std::abort(); }
+size_t ime_f16_kv_size(int, int, int) { return 0; }
+bool ime_f16_attention_kv(uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*, uint16_t*, int, int, int, int,
+                          int, int, float, const float*) { return false; }
 bool ime_f16_attention_gqa(uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*, int, int, int, int,
                            int, float, const float*) {
     return false;

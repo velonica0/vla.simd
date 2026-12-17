@@ -145,7 +145,7 @@ bool ime_tcm();
 bool ime_f16_lm();
 
 // TCPU_IME_F16_FUSION=0: with fp16 tile tensors on, keep TurboVLA's vision
-// projection and fusion stack on fp32 tensors between the IME2 kernels (default on).
+// projection, fusion stack and action head on fp32 tensors between the IME2 kernels (default on).
 bool ime_f16_fusion();
 
 // TCPU_IME_SPREAD=0: with TCPU_IME=1, do not pin the OpenMP threads. Default on:
@@ -154,6 +154,10 @@ bool ime_f16_fusion();
 // cluster. Any OpenMP affinity variable (OMP_PROC_BIND, OMP_PLACES,
 // GOMP_CPU_AFFINITY) also turns it off.
 bool ime_spread();
+
+// TCPU_HUGE=0: RVV builds only, do not ask for transparent huge pages for weights
+// and large buffers (hal/common/aligned.h). Default on.
+bool huge();
 
 // TCPU_IME_I8=0: on RVV builds with the integer IME kernel (TCPU_RVV_IME_I8),
 // report no int8 GEMM, so W8A8 requests keep their fp32 path. Default on: the

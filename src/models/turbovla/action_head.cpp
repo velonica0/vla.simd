@@ -7,7 +7,9 @@
 #include "action_head.h"
 #include "models/arena.h"
 #include "ops/lm_ops.h"
+#include "hal/common/env.h"
 #include "io/files.h"
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -125,7 +127,87 @@ bool TurboActionHead::load(const std::string& dir) {
         const float* w = take((size_t)out*in);
         const float* b = take((size_t)out);
         mlp[(size_t)i].init(w, b, out, in, Role::Generic);
+        if (i < cfg.mlp_layers-1 && ime_f16_enabled()) {
+            mlp_t.emplace_back();
+            mlp_t.back().init(w, b, out, in, Role::Gemm);
+        }
     }
+    prepare_f16();
+    return true;
+}
+
+void TurboActionHead::prepare_f16() {
+    const int D = cfg.hidden, HD = cfg.head_dim();
+    f16 = ime_f16_enabled() && hal::env::ime_f16_fusion() && D%16 == 0 && cfg.ff%16 == 0 && HD%16 == 0 && HD <= 256 &&
+          cfg.mlp_layers >= 2 && cfg.mlp_hidden%16 == 0;
+    if (!f16) return;
+    const size_t n = (size_t)D*8;
+    ln_tiles.resize(layers.size()*6*n);
+    for (size_t L = 0; L < layers.size(); L++) {
+        const TurboDecoderLayer& l = layers[L];
+        for (const nn::MhaQKV* m : {(const nn::MhaQKV*)&l.self, &l.cross})
+            f16 = f16 && m->wq.tile_ok() && m->wk.tile_ok() && m->wv.tile_ok() && m->wo.tile_ok();
+        f16 = f16 && l.ff1.tile_ok() && l.ff2.tile_ok();
+        const float* src[6] = {l.n1_w, l.n1_b, l.n2_w, l.n2_b, l.n3_w, l.n3_b};
+        for (size_t i = 0; i < 6; i++) ime_f16_bias_tiles(ln_tiles.data() + (L*6 + i)*n, src[i], D);
+    }
+    for (const nn::Linear& l : mlp_t) f16 = f16 && l.tile_ok();
+}
+
+bool TurboActionHead::decode_f16(const float* memory, int n_mem, float* actions_norm) const {
+    const int D = cfg.hidden, C = cfg.chunk, F = cfg.ff, H = cfg.n_heads, HD = cfg.head_dim(), M = cfg.mlp_hidden;
+    const float scale = 1.0f/std::sqrt((float)HD);
+    const auto fit = [](avec<uint16_t>& t, size_t n) { if (t.size() < n) t.resize(n); return t.data(); };
+    const size_t cd = ime_f16_size(C, D), md = ime_f16_size(n_mem, D);
+    uint16_t *xt = fit(x16, cd), *ht = fit(h16, cd), *mem = fit(m16, md), *at = fit(a16, cd);
+    uint16_t *q = fit(q16, cd), *k = fit(k16, md), *v = fit(v16, md);
+    uint16_t *f = fit(ff16, ime_f16_size(C, std::max(F, 2*M)));
+    if (mt_self.size() != ime_f16_mask_size(C, C) || mt_cross.size() != ime_f16_mask_size(C, n_mem)) {
+        mt_self.resize(ime_f16_mask_size(C, C));
+        mt_cross.resize(ime_f16_mask_size(C, n_mem));
+        ime_f16_mask_tiles(mt_self.data(), nullptr, C, C);
+        ime_f16_mask_tiles(mt_cross.data(), nullptr, C, n_mem);
+    }
+    ime_f16_pack(xt, queries, C, D);
+    ime_f16_pack(mem, memory, n_mem, D);
+
+    using L_ = nn::Linear;
+    const size_t n = (size_t)D*8;
+    for (size_t L = 0; L < layers.size(); L++) {
+        const TurboDecoderLayer& l = layers[L];
+        const float* t = ln_tiles.data() + L*6*n;
+        ime_f16_layernorm(ht, xt, t, t + n, C, D, cfg.ln_eps);
+        L_::forward_tiles({{&l.self.wq, q}, {&l.self.wk, k}, {&l.self.wv, v}}, ht, C);
+        if (!ime_f16_attention_gqa(at, q, k, v, C, C, H, H, HD, scale, mt_self.data())) return false;
+        L_::forward_tiles({{&l.self.wo, ht}}, at, C);
+        ime_f16_add(xt, ht, C, D);
+
+        ime_f16_layernorm(ht, xt, t + 2*n, t + 3*n, C, D, cfg.ln_eps);
+        L_::forward_tiles({{&l.cross.wq, q}}, ht, C);
+        L_::forward_tiles({{&l.cross.wk, k}, {&l.cross.wv, v}}, mem, n_mem);
+        if (!ime_f16_attention_gqa(at, q, k, v, C, n_mem, H, H, HD, scale, mt_cross.data())) return false;
+        L_::forward_tiles({{&l.cross.wo, ht}}, at, C);
+        ime_f16_add(xt, ht, C, D);
+
+        ime_f16_layernorm(ht, xt, t + 4*n, t + 5*n, C, D, cfg.ln_eps);
+        L_::forward_tiles({{&l.ff1, f}}, ht, C);
+        ime_f16_relu(f, C, F);
+        L_::forward_tiles({{&l.ff2, ht}}, f, C);
+        ime_f16_add(xt, ht, C, D);
+    }
+    // The action MLP: hidden layers on tiles, the 7-wide output layer in fp32.
+    const size_t nm = ime_f16_size(C, M);
+    const uint16_t* in = xt;
+    for (size_t i = 0; i < mlp_t.size(); i++) {
+        uint16_t* out = f + (i%2)*nm;
+        L_::forward_tiles({{&mlp_t[i], out}}, in, C);
+        ime_f16_relu(out, C, M);
+        in = out;
+    }
+    if (ff.size() < (size_t)C*M) ff.resize((size_t)C*M);
+    if (!ime_f16_unpack(ff.data(), in, C, M)) return false;
+    mlp.back().forward(actions_norm, ff.data(), C);
+    for (int i = 0; i < C*cfg.action_dim; i++) actions_norm[i] = std::tanh(actions_norm[i]);
     return true;
 }
 
@@ -141,6 +223,7 @@ void TurboActionHead::state_tokens(const float* state_norm, float* tokens) const
 }
 
 void TurboActionHead::decode(const float* memory, int n_mem, float* actions_norm) const {
+    if (f16 && decode_f16(memory, n_mem, actions_norm)) return;
     const int D = cfg.hidden, C = cfg.chunk, F = cfg.ff;
     const size_t CD = (size_t)C*D;
     if (x.size()   < CD) x.resize(CD);

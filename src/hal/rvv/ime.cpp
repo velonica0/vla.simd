@@ -1358,6 +1358,44 @@ static inline void rows_update_max(float* mrow, float* rowv, float* alphav, cons
     }
 }
 
+// A thread's working set for one query block of attention. Vector loads from the
+// caches share a bandwidth per four-core cluster even when the data fits L1, and
+// P alone is two thirds of what P V loads, so with TCM all of this lives at the
+// start of the thread's block; K and V^T follow when they fit.
+constexpr size_t ATT_KC = 256;                             // keys per chunk (multiple of 16)
+struct AttScratch {
+    alignas(128) float sp[ATT_KC/8*256];                   // scores of a chunk, fp32
+    alignas(128) _Float16 pp[ATT_KC/8*256];                // softmax numerators, fp16
+    alignas(128) _Float16 ones[ATT_KC/8*128];              // weight tiles whose GEMM output is the row sum
+    alignas(128) float oacc[16*512];                       // P V accumulators, head_dim <= 256
+    alignas(128) float acc[256], rowv[256], alphav[256], c[512], ilv[256], mrow[256], lrow[256];
+    alignas(128) _Float16 q[32*256];                       // the query block, head_dim <= 256
+};
+constexpr size_t ATT_WORDS = sizeof(AttScratch)/2;
+// The calling thread's scratch, and in `kv` the rest of its TCM block (`words`
+// fp16 values) or nullptr without TCM.
+static AttScratch& att_scratch(_Float16*& kv, size_t& words) {
+    static thread_local avec<_Float16> heap;
+    _Float16* b = tcm_block();
+    kv = nullptr;
+    words = 0;
+    if (b && tcm_words() > ATT_WORDS) {
+        kv = b + ATT_WORDS;
+        words = tcm_words() - ATT_WORDS;
+    } else {
+        if (heap.size() < ATT_WORDS) heap.resize(ATT_WORDS);
+        b = heap.data();
+    }
+    AttScratch& a = *reinterpret_cast<AttScratch*>(b);
+    for (_Float16& x : a.ones) x = (_Float16)1.0f;
+    return a;
+}
+// dst <- the query block's tiles of one head ([K8q][4][64] fp16).
+static inline void copy_q(_Float16* dst, const _Float16* src, size_t K8q) {
+    for (size_t i = 0; i < K8q*256; i += 256)
+        __riscv_vse16_v_f16m4(dst + i, __riscv_vle16_v_f16m4(src + i, 256), 256);
+}
+
 // acc <- acc*alphav + c over n slabs.
 static inline void slabs_shrink_add(float* acc, const float* c, const float* alphav, size_t n) {
     for (size_t i = 0; i < n*256; i += 128)
@@ -1365,13 +1403,6 @@ static inline void slabs_shrink_add(float* acc, const float* c, const float* alp
             __riscv_vle32_v_f32m4(c + i, 128), __riscv_vle32_v_f32m4(acc + i, 128),
             __riscv_vle32_v_f32m4(alphav + i%256, 128), 128), 128);
 }
-
-// The weight operand whose GEMM output is the row sum: one chunk of fp16 ones.
-struct OnesTile {
-    alignas(128) _Float16 v[32*128];
-    OnesTile() { for (_Float16& x : v) x = (_Float16)1.0f; }
-};
-const OnesTile ones_tile;
 
 #endif
 
@@ -1420,16 +1451,14 @@ bool ime_f16_attention(uint16_t* out16, const uint16_t* q16, const uint16_t* k16
     #pragma omp parallel
 #endif
   {
-    constexpr size_t KC = 256;                            // keys per chunk (multiple of 16)
-    const size_t KC8 = KC/8;
-    avec<_Float16> pp(KC8*SLAB), kv_heap;
-    avec<float> sp(KC8*SLAB), oacc(NBD*2*SLAB);
-    alignas(128) float acc[256], rowv[256], alphav[256], c[512], ilv[256];
-    alignas(128) float mrow[256], lrow[256];
+    constexpr size_t KC = ATT_KC;
+    static thread_local avec<_Float16> kv_heap;
+    _Float16* kp;
+    size_t kv_words;
+    AttScratch& A = att_scratch(kp, kv_words);
     const vuint16m1_t vtidx = __riscv_vle16_v_u16m1(tidx, 64);
-    _Float16* kp = tcm_block();
-    if (!kp || kp_n + vt_n > tcm_words()) {
-        kv_heap.resize(kp_n + vt_n);
+    if (kp_n + vt_n > kv_words) {
+        if (kv_heap.size() < kp_n + vt_n) kv_heap.resize(kp_n + vt_n);
         kp = kv_heap.data();
     }
     _Float16* vt = kp + kp_n;
@@ -1452,15 +1481,15 @@ bool ime_f16_attention(uint16_t* out16, const uint16_t* q16, const uint16_t* k16
 
             const int blk0 = (int)((long)qblocks*part/parts), blk1 = (int)((long)qblocks*(part + 1)/parts);
             for (int blk=blk0; blk<blk1; blk++) {
-                const _Float16* qp = q + ((size_t)blk*D8 + h*K8q)*256;     // [K8q][4][64]
-                for (int i=0; i<256; i++) { mrow[i] = NINF; lrow[i] = 0.0f; }
-                std::memset(oacc.data(), 0, oacc.size()*sizeof(float));
+                copy_q(A.q, q + ((size_t)blk*D8 + h*K8q)*256, K8q);
+                for (int i=0; i<256; i++) { A.mrow[i] = NINF; A.lrow[i] = 0.0f; }
+                std::memset(A.oacc, 0, NBD*2*SLAB*sizeof(float));
 
                 for (size_t c0=0; c0<SKP; c0+=KC) {
                     const size_t kc  = SKP - c0 < KC ? SKP - c0 : KC;
                     const size_t nk8 = kc/8, g0 = c0/8;
                     for (size_t nb=0; nb<kc/16; nb++)
-                        ime_tile(sp.data() + nb*2*SLAB, qp, kp + (c0/16 + nb)*K8q*128, K8q, SLAB, 64);
+                        ime_tile(A.sp + nb*2*SLAB, A.q, kp + (c0/16 + nb)*K8q*128, K8q, SLAB, 64);
 
                     // Pad mask; slab-wise max -> per-row chunk max -> running max. The scores stay
                     // unscaled in memory: scale (> 0) is applied to the max here and to S below.
@@ -1468,7 +1497,7 @@ bool ime_f16_attention(uint16_t* out16, const uint16_t* q16, const uint16_t* k16
                         const size_t vl = __riscv_vsetvl_e32m4(SLAB - i);
                         vfloat32m4_t mx = __riscv_vfmv_v_f_f32m4(NINF, vl);
                         for (size_t k8=0; k8<nk8; k8++) {
-                            float* s = sp.data() + k8*SLAB + i;
+                            float* s = A.sp + k8*SLAB + i;
                             vfloat32m4_t x = __riscv_vle32_v_f32m4(s, vl);
                             if (g0 + k8 >= kfirst) {
                                 x = __riscv_vfadd_vv_f32m4(x, __riscv_vle32_v_f32m4(
@@ -1477,32 +1506,32 @@ bool ime_f16_attention(uint16_t* out16, const uint16_t* q16, const uint16_t* k16
                             }
                             mx = __riscv_vfmax_vv_f32m4(mx, x, vl);
                         }
-                        __riscv_vse32_v_f32m4(acc + i, __riscv_vfmul_vf_f32m4(mx, scale, vl), vl);
+                        __riscv_vse32_v_f32m4(A.acc + i, __riscv_vfmul_vf_f32m4(mx, scale, vl), vl);
                         i += vl;
                     }
-                    rows_update_max(mrow, rowv, alphav, acc);
+                    rows_update_max(A.mrow, A.rowv, A.alphav, A.acc);
 
                     // P = 2^15 exp(S - m) -> fp16; its row sums -> running sums.
-                    softmax_chunk<false>(pp.data(), sp.data(), nk8, rowv, scale);
-                    ime_tile(c, pp.data(), ones_tile.v, nk8, SLAB, 64);
-                    slabs_shrink_add(lrow, c, alphav, 1);
+                    softmax_chunk<false>(A.pp, A.sp, nk8, A.rowv, scale);
+                    ime_tile(A.c, A.pp, A.ones, nk8, SLAB, 64);
+                    slabs_shrink_add(A.lrow, A.c, A.alphav, 1);
 
                     // O = O*alpha + P V_chunk, 16 head dims per call, kept as two slabs [2][32 rows][8].
                     for (size_t nb=0; nb<NBD; nb++) {
-                        ime_tile(c, pp.data(), vt + (nb*K8p + g0)*128, nk8, SLAB, 64);
-                        slabs_shrink_add(oacc.data() + nb*2*SLAB, c, alphav, 2);
+                        ime_tile(A.c, A.pp, vt + (nb*K8p + g0)*128, nk8, SLAB, 64);
+                        slabs_shrink_add(A.oacc + nb*2*SLAB, A.c, A.alphav, 2);
                     }
                 }
 
                 // out tile (dims nb*16 + hh*8 .., rows t*8 ..) = O / l, narrowed in place.
                 for (size_t i=0; i<SLAB; i+=128)
-                    __riscv_vse32_v_f32m4(ilv + i, __riscv_vfrdiv_vf_f32m4(__riscv_vle32_v_f32m4(lrow + i, 128), 1.0f, 128), 128);
+                    __riscv_vse32_v_f32m4(A.ilv + i, __riscv_vfrdiv_vf_f32m4(__riscv_vle32_v_f32m4(A.lrow + i, 128), 1.0f, 128), 128);
                 for (size_t nb=0; nb<NBD; nb++)
                     for (int t=0; t<4; t++)
                         for (int hh=0; hh<2; hh++) {
                             const vfloat32m2_t o = __riscv_vfmul_vv_f32m2(
-                                __riscv_vle32_v_f32m2(oacc.data() + (nb*2 + hh)*SLAB + t*64, 64),
-                                __riscv_vle32_v_f32m2(ilv + t*64, 64), 64);
+                                __riscv_vle32_v_f32m2(A.oacc + (nb*2 + hh)*SLAB + t*64, 64),
+                                __riscv_vle32_v_f32m2(A.ilv + t*64, 64), 64);
                             __riscv_vse16_v_f16m1(out + (((size_t)blk*D8 + h*K8q + nb*2 + hh)*4 + t)*64,
                                                   __riscv_vfncvt_f_f_w_f16m1(o, 64), 64);
                         }
@@ -1611,11 +1640,21 @@ void ime_f16_mask_tiles(float* mt, const float* mask, int rows_q, int rows_k) {
 
 // Grouped-query attention on tile tensors with an additive mask: the kernel of
 // ime_f16_attention with separate query and key counts, n_q/n_kv query heads per
-// K/V head (K and V^T packed once per K/V head) and the mask from
-// ime_f16_mask_tiles. A query row with every key blocked gets the mean of V.
-bool ime_f16_attention_gqa(uint16_t* out16, const uint16_t* q16, const uint16_t* k16, const uint16_t* v16,
-                           int rows_q, int rows_k, int n_q, int n_kv, int head_dim, float scale,
-                           const float* mt) {
+// K/V head and the mask from ime_f16_mask_tiles. A query row with every key
+// blocked gets the mean of V. The K/V heads are packed once into `pack`
+// (ime_f16_kv_size words), shared by all threads, and the work is then one query
+// head and one 32-row query block at a time: with the expert's 5 K/V heads and 2
+// query blocks, units that each packed their own head left six of eight threads
+// idle for half the call. With pack = nullptr each unit packs its own head. Only the first `fresh` key rows are packed from k and v;
+// the caller vouches for the rest, so keys that do not change between calls (the
+// expert's prefix, over its solver steps) are packed once.
+size_t ime_f16_kv_size(int rows_k, int n_kv, int head_dim) {
+    return (size_t)n_kv*(((size_t)rows_k + 15)/16*16)*head_dim*2;
+}
+
+bool ime_f16_attention_kv(uint16_t* out16, const uint16_t* q16, const uint16_t* k16, const uint16_t* v16,
+                          uint16_t* pack, int fresh, int rows_q, int rows_k, int n_q, int n_kv, int head_dim,
+                          float scale, const float* mt) {
 #if TCPU_IME_MT == 4
     if (head_dim % 16 != 0 || head_dim > 256 || rows_q <= 0 || rows_k <= 0 || n_kv <= 0 || n_q % n_kv != 0 ||
         !mt || !ime_f16_enabled()) return false;
@@ -1634,16 +1673,14 @@ bool ime_f16_attention_gqa(uint16_t* out16, const uint16_t* q16, const uint16_t*
     const _Float16* v = reinterpret_cast<const _Float16*>(v16);
     _Float16* out = reinterpret_cast<_Float16*>(out16);
 
-    // A unit is one head and a share of the query blocks; a thread packs the
-    // head's K and V^T (into its TCM block when they fit) and runs the share.
 #if defined(_OPENMP)
     const int nt = omp_get_max_threads();
 #else
     const int nt = 1;
 #endif
-    int parts = (3*nt + n_kv - 1)/n_kv;
-    if (parts > qblocks) parts = qblocks;
-    if (parts < 1) parts = 1;
+    const int parts = std::max(1, std::min((3*nt + n_kv - 1)/n_kv, qblocks));
+    _Float16* const pk = reinterpret_cast<_Float16*>(pack);
+    const int npair = (int)(SKP/16), nfresh = fresh >= rows_k ? npair : (fresh + 15)/16;   // runs of 16 keys
 
     // idx[i]: the 8x8 transpose as a gather.
     alignas(128) uint16_t tidx[64];
@@ -1653,124 +1690,146 @@ bool ime_f16_attention_gqa(uint16_t* out16, const uint16_t* q16, const uint16_t*
     #pragma omp parallel
 #endif
   {
-    constexpr size_t KC = 256;                            // keys per chunk (multiple of 16)
-    const size_t KC8 = KC/8;
-    // The expert calls this 320 times per chunk on 50 rows: keep the buffers.
-    static thread_local avec<_Float16> pp, kv_heap;
-    static thread_local avec<float> sp, oacc;
-    static thread_local std::vector<float> meanv;
-    if (pp.size() < KC8*SLAB) { pp.resize(KC8*SLAB); sp.resize(KC8*SLAB); }
-    if (oacc.size() < NBD*2*SLAB) oacc.resize(NBD*2*SLAB);
-    if (meanv.size() < (size_t)head_dim) meanv.resize((size_t)head_dim);
-    alignas(128) float acc[256], rowv[256], alphav[256], c[512], ilv[256];
-    alignas(128) float mrow[256], lrow[256];
-    const vuint16m1_t vtidx = __riscv_vle16_v_u16m1(tidx, 64);
-    _Float16* kp = tcm_block();
-    if (!kp || kp_n + vt_n > tcm_words()) {
+    constexpr size_t KC = ATT_KC;
+    static thread_local avec<_Float16> kv_heap;
+    _Float16* own;
+    size_t own_words;
+    AttScratch& A = att_scratch(own, own_words);
+    if (!pack && kp_n + vt_n > own_words) {
         if (kv_heap.size() < kp_n + vt_n) kv_heap.resize(kp_n + vt_n);
-        kp = kv_heap.data();
+        own = kv_heap.data();
     }
-    _Float16* vt = kp + kp_n;
-#if defined(_OPENMP)
-    #pragma omp for schedule(dynamic, 1) collapse(2)
-#endif
-    for (int kvh=0; kvh<n_kv; kvh++)
-        for (int part=0; part<parts; part++) {
-            // K tile pair (nb, k8): halves are key tiles 2nb and 2nb+1, whole tile copies.
-            for (size_t kt=0; kt<SKP/8; kt+=2)
-                for (size_t k8=0; k8<K8q; k8++)
-                    __riscv_vse16_v_f16m2(kp + ((kt/2)*K8q + k8)*128,
-                        __riscv_vle16_v_f16m2(k + (((kt/4)*D8k + kvh*K8q + k8)*4 + kt%4)*64, 128), 128);
-            // V^T tile (nb, key group), half hh: the transpose of V's tile (key group, dims).
-            for (size_t kg=0; kg<K8p; kg++)
-                for (size_t d8=0; d8<K8q; d8++)
-                    __riscv_vse16_v_f16m1(vt + ((d8/2)*K8p + kg)*128 + (d8%2)*64,
-                        __riscv_vrgather_vv_f16m1(
-                            __riscv_vle16_v_f16m1(v + (((kg/4)*D8k + kvh*K8q + d8)*4 + kg%4)*64, 64), vtidx, 64), 64);
-            bool have_mean = false;
-
-            const int blk0 = (int)((long)qblocks*part/parts), blk1 = (int)((long)qblocks*(part + 1)/parts);
-            for (int gq=0; gq<G; gq++)
-            for (int blk=blk0; blk<blk1; blk++) {
-                const size_t hq = (size_t)kvh*G + gq;
-                const _Float16* qp = q + ((size_t)blk*D8q + hq*K8q)*256;     // [K8q][4][64]
+    const vuint16m1_t vtidx = __riscv_vle16_v_u16m1(tidx, 64);
+    // Keys 16*kb .. +15 of head kvh into that head's K tiles and V^T tiles.
+    const auto pack16 = [&](_Float16* kp, _Float16* vt, int kvh, int kb) {
+        const size_t kt = (size_t)kb*2;
+        // K tile pair (kb, k8): key tiles kt and kt+1, adjacent in the source too.
+        for (size_t k8=0; k8<K8q; k8++)
+            __riscv_vse16_v_f16m2(kp + ((size_t)kb*K8q + k8)*128,
+                __riscv_vle16_v_f16m2(k + (((kt/4)*D8k + kvh*K8q + k8)*4 + kt%4)*64, 128), 128);
+        // V^T tile (nb, key group), half hh: the transpose of V's tile (key group, dims).
+        for (size_t kg=kt; kg<kt+2; kg++)
+            for (size_t d8=0; d8<K8q; d8++)
+                __riscv_vse16_v_f16m1(vt + ((d8/2)*K8p + kg)*128 + (d8%2)*64,
+                    __riscv_vrgather_vv_f16m1(
+                        __riscv_vle16_v_f16m1(v + (((kg/4)*D8k + kvh*K8q + d8)*4 + kg%4)*64, 64), vtidx, 64), 64);
+    };
+    // Query head hq, rows 32*blk .. +31.
+    const auto cell = [&](int hq, int blk, const _Float16* kp, const _Float16* vt) {
+                copy_q(A.q, q + ((size_t)blk*D8q + hq*K8q)*256, K8q);
                 const float* mb = mt + (size_t)blk*K8p*SLAB;
-                for (int i=0; i<256; i++) { mrow[i] = NINF; lrow[i] = 0.0f; }
-                std::memset(oacc.data(), 0, NBD*2*SLAB*sizeof(float));
+                for (int i=0; i<256; i++) { A.mrow[i] = NINF; A.lrow[i] = 0.0f; }
+                std::memset(A.oacc, 0, NBD*2*SLAB*sizeof(float));
 
                 for (size_t c0=0; c0<SKP; c0+=KC) {
                     const size_t kc  = SKP - c0 < KC ? SKP - c0 : KC;
                     const size_t nk8 = kc/8, g0 = c0/8;
                     for (size_t nb=0; nb<kc/16; nb++)
-                        ime_tile(sp.data() + nb*2*SLAB, qp, kp + (c0/16 + nb)*K8q*128, K8q, SLAB, 64);
+                        ime_tile(A.sp + nb*2*SLAB, A.q, kp + (c0/16 + nb)*K8q*128, K8q, SLAB, 64);
 
                     // scale (and pad mask); slab-wise max -> per-row chunk max -> running max.
                     for (size_t i = 0; i < SLAB;) {
                         const size_t vl = __riscv_vsetvl_e32m4(SLAB - i);
                         vfloat32m4_t mx = __riscv_vfmv_v_f_f32m4(NINF, vl);
                         for (size_t k8=0; k8<nk8; k8++) {
-                            float* s = sp.data() + k8*SLAB + i;
+                            float* s = A.sp + k8*SLAB + i;
                             const vfloat32m4_t x = __riscv_vfmacc_vf_f32m4(
                                 __riscv_vle32_v_f32m4(mb + (g0 + k8)*SLAB + i, vl), scale,
                                 __riscv_vle32_v_f32m4(s, vl), vl);
                             __riscv_vse32_v_f32m4(s, x, vl);
                             mx = __riscv_vfmax_vv_f32m4(mx, x, vl);
                         }
-                        __riscv_vse32_v_f32m4(acc + i, mx, vl);
+                        __riscv_vse32_v_f32m4(A.acc + i, mx, vl);
                         i += vl;
                     }
-                    rows_update_max(mrow, rowv, alphav, acc);
+                    rows_update_max(A.mrow, A.rowv, A.alphav, A.acc);
 
                     // P = 2^15 exp(S - m) -> fp16; its row sums -> running sums.
-                    softmax_chunk<false>(pp.data(), sp.data(), nk8, rowv, 1.0f);
-                    ime_tile(c, pp.data(), ones_tile.v, nk8, SLAB, 64);
-                    slabs_shrink_add(lrow, c, alphav, 1);
+                    softmax_chunk<false>(A.pp, A.sp, nk8, A.rowv, 1.0f);
+                    ime_tile(A.c, A.pp, A.ones, nk8, SLAB, 64);
+                    slabs_shrink_add(A.lrow, A.c, A.alphav, 1);
 
                     // O = O*alpha + P V_chunk, 16 head dims per call, kept as two slabs [2][32 rows][8].
                     for (size_t nb=0; nb<NBD; nb++) {
-                        ime_tile(c, pp.data(), vt + (nb*K8p + g0)*128, nk8, SLAB, 64);
-                        slabs_shrink_add(oacc.data() + nb*2*SLAB, c, alphav, 2);
+                        ime_tile(A.c, A.pp, vt + (nb*K8p + g0)*128, nk8, SLAB, 64);
+                        slabs_shrink_add(A.oacc + nb*2*SLAB, A.c, A.alphav, 2);
                     }
                 }
 
                 // out tile (dims nb*16 + hh*8 .., rows t*8 ..) = O / l, narrowed in place.
                 bool blocked = false;
                 for (size_t i=0; i<SLAB; i+=128) {
-                    const vbool8_t none = __riscv_vmfeq_vf_f32m4_b8(__riscv_vle32_v_f32m4(mrow + i, 128), NINF, 128);
+                    const vbool8_t none = __riscv_vmfeq_vf_f32m4_b8(__riscv_vle32_v_f32m4(A.mrow + i, 128), NINF, 128);
                     const long at = __riscv_vfirst_m_b8(none, 128);
                     blocked = blocked || (at >= 0 && blk*32 + (int)(i + (size_t)at)/8 < rows_q);
-                    __riscv_vse32_v_f32m4(ilv + i, __riscv_vfmerge_vfm_f32m4(
-                        __riscv_vfrdiv_vf_f32m4(__riscv_vle32_v_f32m4(lrow + i, 128), 1.0f, 128), 0.0f, none, 128), 128);
+                    __riscv_vse32_v_f32m4(A.ilv + i, __riscv_vfmerge_vfm_f32m4(
+                        __riscv_vfrdiv_vf_f32m4(__riscv_vle32_v_f32m4(A.lrow + i, 128), 1.0f, 128), 0.0f, none, 128), 128);
                 }
                 for (size_t nb=0; nb<NBD; nb++)
                     for (int t=0; t<4; t++)
                         for (int hh=0; hh<2; hh++) {
                             const vfloat32m2_t o = __riscv_vfmul_vv_f32m2(
-                                __riscv_vle32_v_f32m2(oacc.data() + (nb*2 + hh)*SLAB + t*64, 64),
-                                __riscv_vle32_v_f32m2(ilv + t*64, 64), 64);
+                                __riscv_vle32_v_f32m2(A.oacc + (nb*2 + hh)*SLAB + t*64, 64),
+                                __riscv_vle32_v_f32m2(A.ilv + t*64, 64), 64);
                             __riscv_vse16_v_f16m1(out + (((size_t)blk*D8q + hq*K8q + nb*2 + hh)*4 + t)*64,
                                                   __riscv_vfncvt_f_f_w_f16m1(o, 64), 64);
                         }
                 if (blocked) {
-                    // every key blocked: uniform weights, i.e. the mean of V over the keys
-                    if (!have_mean) {
-                        for (int d=0; d<head_dim; d++) {
-                            double sum = 0.0;
-                            for (int key=0; key<rows_k; key++)
-                                sum += (double)(float)v[((((size_t)key/32)*D8k + kvh*K8q + d/8)*4 + (key%32)/8)*64 +
-                                                        (key%8)*8 + d%8];
-                            meanv[d] = (float)(sum/rows_k);
+                    // every key blocked: uniform weights, i.e. the mean of V over the keys.
+                    // V^T tile (nb, key group) half hh holds dims nb*16 + hh*8 .. +7 by 8 keys.
+                    // A padded prefix has such rows in every layer, so this is not a rare path.
+                    float meanv[256];
+                    const size_t full = (size_t)rows_k/8, tail = (size_t)rows_k%8;
+                    const float inv = 1.0f/(float)rows_k;
+                    for (size_t d8=0; d8<K8q; d8++) {
+                        const _Float16* t = vt + (d8/2)*K8p*128 + (d8%2)*64;
+                        vfloat32m2_t sum = __riscv_vfmv_v_f_f32m2(0.0f, 64);
+                        for (size_t kg=0; kg<full; kg++)
+                            sum = __riscv_vfwadd_wv_f32m2(sum, __riscv_vle16_v_f16m1(t + kg*128, 64), 64);
+                        alignas(128) float tile[64];
+                        __riscv_vse32_v_f32m2(tile, sum, 64);
+                        fold8(meanv + d8*8, tile);
+                        for (size_t r=0; r<8; r++) {
+                            for (size_t key=0; key<tail; key++) meanv[d8*8 + r] += (float)t[full*128 + r*8 + key];
+                            meanv[d8*8 + r] *= inv;
                         }
-                        have_mean = true;
                     }
                     for (int r=0; r<32; r++) {
-                        if (mrow[r*8] != NINF || blk*32 + r >= rows_q) continue;
+                        if (A.mrow[r*8] != NINF || blk*32 + r >= rows_q) continue;
                         for (int d=0; d<head_dim; d++)
                             out[(((size_t)blk*D8q + hq*K8q + d/8)*4 + r/8)*64 + (r%8)*8 + d%8] = (_Float16)meanv[d];
                     }
                 }
+    };
+    if (pack) {
+        // Shared K/V, one query head and block at a time.
+#if defined(_OPENMP)
+        #pragma omp for schedule(static) collapse(2)
+#endif
+        for (int kvh=0; kvh<n_kv; kvh++)
+            for (int kb=0; kb<nfresh; kb++)
+                pack16(pk + (size_t)kvh*(kp_n + vt_n), pk + (size_t)kvh*(kp_n + vt_n) + kp_n, kvh, kb);
+#if defined(_OPENMP)
+        #pragma omp for schedule(dynamic, 1) collapse(2)
+#endif
+        for (int hq=0; hq<n_q; hq++)
+            for (int blk=0; blk<qblocks; blk++) {
+                const _Float16* kp = pk + (size_t)(hq/G)*(kp_n + vt_n);
+                cell(hq, blk, kp, kp + kp_n);
             }
-        }
+    } else {
+        // Each unit packs its K/V head into the thread's TCM and runs a share of the blocks.
+#if defined(_OPENMP)
+        #pragma omp for schedule(dynamic, 1) collapse(2)
+#endif
+        for (int kvh=0; kvh<n_kv; kvh++)
+            for (int part=0; part<parts; part++) {
+                for (int kb=0; kb<npair; kb++) pack16(own, own + kp_n, kvh, kb);
+                const int blk0 = (int)((long)qblocks*part/parts), blk1 = (int)((long)qblocks*(part + 1)/parts);
+                for (int gq=0; gq<G; gq++)
+                    for (int blk=blk0; blk<blk1; blk++) cell(kvh*G + gq, blk, own, own + kp_n);
+            }
+    }
   }
     return true;
 #else
@@ -1778,6 +1837,18 @@ bool ime_f16_attention_gqa(uint16_t* out16, const uint16_t* q16, const uint16_t*
     (void)head_dim; (void)scale; (void)mt;
     return false;
 #endif
+}
+
+bool ime_f16_attention_gqa(uint16_t* out, const uint16_t* q, const uint16_t* k, const uint16_t* v,
+                           int rows_q, int rows_k, int n_q, int n_kv, int head_dim, float scale,
+                           const float* mt) {
+    // With enough query blocks, units that pack their own K/V head into TCM balance
+    // well; with few, one shared pack and finer units win.
+    if (rows_q > 96) return ime_f16_attention_kv(out, q, k, v, nullptr, rows_k, rows_q, rows_k, n_q, n_kv, head_dim, scale, mt);
+    static thread_local avec<uint16_t> pack;             // the calling thread's, read by its team
+    const size_t n = rows_k > 0 && n_kv > 0 && head_dim > 0 ? ime_f16_kv_size(rows_k, n_kv, head_dim) : 0;
+    if (pack.size() < n) pack.resize(n);
+    return ime_f16_attention_kv(out, q, k, v, pack.data(), rows_k, rows_q, rows_k, n_q, n_kv, head_dim, scale, mt);
 }
 
 } // namespace tcpu

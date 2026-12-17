@@ -480,6 +480,12 @@ bool ActionExpert::denoise_f16(const std::vector<VlmKV>& kv, int n_prefix, const
         }
     }
 
+    // The packed K/V heads of every layer, kept over the solver steps: after the
+    // first step only a self layer's suffix keys (its first CP rows) are repacked.
+    std::vector<avec<uint16_t>> Pk(NL);
+    for (int L = 0; L < NL; L++)
+        Pk[L].resize(ime_f16_kv_size(layers[L].is_self_attn ? SKS : n_prefix, cfg.n_kv, HD));
+
     const size_t nh = ime_f16_size(C, EH), nq = ime_f16_size(C, QF), nf = ime_f16_size(C, EF);
     avec<uint16_t> h(nh), hn(nh), o(nh), q(nq), attn(nq), g(nf), u(nf);
     std::vector<float> hf((size_t)C*EH), hfn(hf.size());
@@ -510,8 +516,8 @@ bool ActionExpert::denoise_f16(const std::vector<VlmKV>& kv, int n_prefix, const
                 ime_f16_rope(Kt[L].data(), ct_full.data(), st_full.data(), C, cfg.n_kv, HD);
                 P.toc(P.rope);
                 P.tic();
-                ok = ime_f16_attention_gqa(attn.data(), q.data(), Kt[L].data(), Vt[L].data(), C, SKS,
-                                           cfg.n_q, cfg.n_kv, HD, scale, mt_self.data());
+                ok = ime_f16_attention_kv(attn.data(), q.data(), Kt[L].data(), Vt[L].data(), Pk[L].data(),
+                                          step == 0 ? SKS : CP, C, SKS, cfg.n_q, cfg.n_kv, HD, scale, mt_self.data());
                 P.toc(P.attn);
             } else {
                 P.tic();
@@ -521,8 +527,9 @@ bool ActionExpert::denoise_f16(const std::vector<VlmKV>& kv, int n_prefix, const
                 ime_f16_rope(q.data(), ct_reb.data(), st_reb.data(), C, cfg.n_q, HD);
                 P.toc(P.rope);
                 P.tic();
-                ok = ime_f16_attention_gqa(attn.data(), q.data(), Kt[L].data(), Vt[L].data(), C, n_prefix,
-                                           cfg.n_q, cfg.n_kv, HD, scale, mt_cross.data());
+                ok = ime_f16_attention_kv(attn.data(), q.data(), Kt[L].data(), Vt[L].data(), Pk[L].data(),
+                                          step == 0 ? n_prefix : 0, C, n_prefix, cfg.n_q, cfg.n_kv, HD, scale,
+                                          mt_cross.data());
                 P.toc(P.attn);
             }
             P.tic();

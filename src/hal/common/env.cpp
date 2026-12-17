@@ -216,6 +216,11 @@ bool ime_f16_lm() {
     return v;
 }
 
+bool huge() {
+    static const bool v = flag_on("TCPU_HUGE", true);
+    return v;
+}
+
 bool ime_f16_fusion() {
     static const bool v = flag_on("TCPU_IME_F16_FUSION", true);
     return v;
