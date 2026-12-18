@@ -599,12 +599,12 @@ void quant_rows_f32(int8_t* d, float* sc, const float* x, int n, int K, size_t K
     }
 }
 
-// i8_cell with an fp32 row-major epilogue: rows [mb*32, mb*32 + n) of job.out.
-inline void i8_cell_f32(const int8_t* a, const float* sc, const ImeI8F32Job& job, const int8_t* Wt,
-                        int nb, int mb, int n, size_t KS) {
-    alignas(128) int32_t c[8*64];
+// int32 tiles c [4][2][64] of (row block mb, panel nb) -> fp32 rows [0, n) of
+// dst (row stride ld floats) at column col: fma(acc*wscale, ascale, bias), as
+// dense_linear_i8_ref.
+inline void i8_epi_to(float* dst, size_t ld, size_t col, const int32_t* c, const float* sc,
+                      const ImeI8F32Job& job, int nb, int n) {
     alignas(128) float f[64];
-    i8_tile(c, a, Wt + (size_t)nb*KS*256, KS, 128, 64, 0);
     for (int h=0; h<2; h++) {
         const vfloat32m2_t ws = __riscv_vle32_v_f32m2(job.ws_tiles + ((size_t)nb*2 + h)*64, 64);
         const vfloat32m2_t bs = __riscv_vle32_v_f32m2(job.bias_tiles + ((size_t)nb*2 + h)*64, 64);
@@ -613,7 +613,7 @@ inline void i8_cell_f32(const int8_t* a, const float* sc, const ImeI8F32Job& job
             __riscv_vse32_v_f32m2(f, __riscv_vfmadd_vv_f32m2(__riscv_vfmul_vv_f32m2(v, ws, 64),
                 __riscv_vle32_v_f32m2(sc + (size_t)t*64, 64), bs, 64), 64);
             for (int i=0; i<8 && t*8 + i < n; i++)
-                std::memcpy(job.out + ((size_t)mb*32 + t*8 + i)*job.N + nb*16 + h*8, f + i*8, 32);
+                std::memcpy(dst + (size_t)(t*8 + i)*ld + col + h*8, f + i*8, 32);
         }
     }
 }
@@ -623,17 +623,26 @@ inline void i8_cell_f32(const int8_t* a, const float* sc, const ImeI8F32Job& job
 void ime_f32_linear_i8(const ImeI8F32Job* jobs, int n_jobs, const float* x, int rows, int K) {
     const int MB = (rows + 31)/32;
     const size_t KS = (size_t)K/16, astep = KS*4*128;
+    constexpr int SG = 8;                                     // panels per output group
 #if defined(_OPENMP)
     const int nt = omp_in_parallel() ? 1 : omp_get_max_threads();
 #else
     const int nt = 1;
 #endif
     // As ime_f16_linear_i8: each thread quantizes a chunk of row blocks into its
-    // TCM block and runs every weight panel of every job over it; the cells
-    // (row block, panel) are split evenly and statically, block-major.
+    // TCM block and runs weight panels over it; the cells (row block, panel) are
+    // split evenly and statically, block-major. The difference is the output: a
+    // cell's fp32 rows are 64 bytes each, and stored straight into a wide
+    // [rows][N] matrix they cost more than the GEMM (BitNet's gate/up, N = 13824).
+    // So the cells of SG panels go to a per-thread stage and leave as one
+    // SG*64-byte run per row: 30% off BitVLA's int8 layers at 8 threads. Reading
+    // each weight from DRAM only once instead (a column split, K-blocked through
+    // the TCM) was slower, and giving each cluster half the panels gained under
+    // 10% before staging and nothing after.
     int total_nb = 0;
     for (int j=0; j<n_jobs; j++) total_nb += jobs[j].N/16;
     auto run = [&](int b0, int bn, int p0, int p1) {
+        static thread_local avec<float> stage;
         static thread_local avec<int8_t> heap, row8;
         static thread_local avec<float> scs;
         if (row8.size() < (size_t)K) row8.resize((size_t)K);
@@ -646,6 +655,7 @@ void ime_f32_linear_i8(const ImeI8F32Job* jobs, int n_jobs, const float* x, int 
             buf = heap.data();
         }
         if (scs.size() < (size_t)cap*256) scs.resize((size_t)cap*256);
+        if (stage.size() < (size_t)cap*32*SG*16) stage.resize((size_t)cap*32*SG*16);
         for (int c0=b0; c0<b0+bn; c0+=cap) {
             const int cn = std::min(cap, b0 + bn - c0);
             for (int i=0; i<cn; i++) {
@@ -660,10 +670,22 @@ void ime_f32_linear_i8(const ImeI8F32Job* jobs, int n_jobs, const float* x, int 
                 const int nb0 = std::max(p0 - base, 0), nb1 = std::min(p1 - base, NB);
                 base += NB;
                 const int8_t* Wt = job.Wq + i8_ime_offset(job.N, K);
-                for (int nb=nb0; nb<nb1; nb++)
-                    for (int i=0; i<cn; i++)
-                        i8_cell_f32(buf + (size_t)i*astep, scs.data() + (size_t)i*256, job, Wt, nb, c0 + i,
-                                    std::min(32, rows - (c0 + i)*32), KS);
+                for (int g0=nb0; g0<nb1; g0+=SG) {
+                    const int gn = std::min(SG, nb1 - g0);
+                    for (int nb=g0; nb<g0+gn; nb++)
+                        for (int i=0; i<cn; i++) {
+                            alignas(128) int32_t c[8*64];
+                            i8_tile(c, buf + (size_t)i*astep, Wt + (size_t)nb*KS*256, KS, 128, 64, 0);
+                            i8_epi_to(stage.data() + (size_t)i*32*SG*16, (size_t)SG*16, (size_t)(nb - g0)*16, c,
+                                      scs.data() + (size_t)i*256, job, nb, std::min(32, rows - (c0 + i)*32));
+                        }
+                    for (int i=0; i<cn; i++) {
+                        const int n = std::min(32, rows - (c0 + i)*32);
+                        for (int r=0; r<n; r++)
+                            std::memcpy(job.out + ((size_t)(c0 + i)*32 + r)*job.N + (size_t)g0*16,
+                                        stage.data() + ((size_t)i*32 + r)*SG*16, (size_t)gn*64);
+                    }
+                }
             }
         }
     };
