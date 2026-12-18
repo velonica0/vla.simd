@@ -54,7 +54,10 @@ struct BitvlaTrace {
     std::vector<float> actions_norm; // [chunk, action_dim]
 };
 
-struct BitvlaTimes { double vision_ms = 0, lm_ms = 0, head_ms = 0; };
+// Per-call times; part[] splits vision and the LM by step (BitvlaPart).
+enum BitvlaPart { V_PATCH, V_NORM, V_QKV, V_ATTN, V_O, V_ADD, V_FC1, V_GELU, V_FC2, V_PROJ,
+                  L_NORM, L_QKV, L_ROPE, L_ATTN, L_O, L_ADD, L_GATEUP, L_RELU2, L_DOWN, N_PARTS };
+struct BitvlaTimes { double vision_ms = 0, lm_ms = 0, head_ms = 0, part[N_PARTS] = {}; };
 
 class BitvlaModel {
 public:
@@ -98,7 +101,7 @@ private:
     BitvlaTrace tr;
     BitvlaTimes tm;
 
-    void encode_view(const uint8_t* rgb, float* out);   // out [n_patches, lm_hidden]
+    void encode_views(const uint8_t* frames, int n_views, float* out);   // out [n_views*n_patches, lm_hidden]
     void lm_forward(std::vector<float>& h, int seq);    // in place, ends with the output norm
 };
 

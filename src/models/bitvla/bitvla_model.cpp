@@ -31,17 +31,6 @@ void add_into(float* h, const float* o, size_t n) {
     for (size_t i = 0; i < n; i++) h[i] += o[i];
 }
 
-// BitNet's MLP gate: g = relu(g)^2 * u
-void relu2_gate(float* g, const float* u, size_t n) {
-#if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) if(n > 65536)
-#endif
-    for (size_t i = 0; i < n; i++) {
-        const float r = g[i] > 0.0f ? g[i] : 0.0f;
-        g[i] = r*r*u[i];
-    }
-}
-
 // RMSNorm over rows of n in fp32 (the shared rmsnorm sums in scalar double,
 // which the A100 cores run slowly: BitNet has four norms per layer).
 void rms_rows(float* out, const float* x, const float* w, int rows, int n, float eps) {
@@ -76,6 +65,147 @@ void rms_rows(float* out, const float* x, const float* w, int rows, int n, float
     }
 }
 
+// h += o, then x = rms_norm(h)*w: add_into and rms_rows in one pass over h
+// (same arithmetic, so the same bits).
+void add_rms_rows(float* h, const float* o, float* x, const float* w, int rows, int n, float eps) {
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int r = 0; r < rows; r++) {
+        float* hr = h + (size_t)r*n;
+        const float* orow = o + (size_t)r*n;
+        float* xr = x + (size_t)r*n;
+#if defined(__riscv_v_intrinsic)
+        const size_t vmax = __riscv_vsetvlmax_e32m8();
+        vfloat32m8_t acc = __riscv_vfmv_v_f_f32m8(0.0f, vmax);
+        for (size_t i = 0, vl; i < (size_t)n; i += vl) {
+            vl = __riscv_vsetvl_e32m8((size_t)n - i);
+            const vfloat32m8_t v = __riscv_vfadd_vv_f32m8(__riscv_vle32_v_f32m8(hr + i, vl),
+                                                          __riscv_vle32_v_f32m8(orow + i, vl), vl);
+            __riscv_vse32_v_f32m8(hr + i, v, vl);
+            acc = __riscv_vfmacc_vv_f32m8_tu(acc, v, v, vl);
+        }
+        const float ss = __riscv_vfmv_f_s_f32m1_f32(
+            __riscv_vfredusum_vs_f32m8_f32m1(acc, __riscv_vfmv_v_f_f32m1(0.0f, 1), vmax));
+        const float inv = 1.0f/std::sqrt(ss/(float)n + eps);
+        for (size_t i = 0, vl; i < (size_t)n; i += vl) {
+            vl = __riscv_vsetvl_e32m8((size_t)n - i);
+            __riscv_vse32_v_f32m8(xr + i, __riscv_vfmul_vv_f32m8(__riscv_vfmul_vf_f32m8(
+                __riscv_vle32_v_f32m8(hr + i, vl), inv, vl), __riscv_vle32_v_f32m8(w + i, vl), vl), vl);
+        }
+#else
+        double ss = 0.0;
+        for (int i = 0; i < n; i++) { hr[i] += orow[i]; ss += (double)hr[i]*hr[i]; }
+        const float inv = (float)(1.0/std::sqrt(ss/n + eps));
+        for (int i = 0; i < n; i++) xr[i] = hr[i]*inv*w[i];
+#endif
+    }
+}
+
+// If o: h += o. Then x = layernorm(h)*w + b with double mean and variance as
+// the shared layernorm, vectorized (that one sums in scalar double, which the
+// A100 cores run slowly); only the summation order differs.
+void add_ln_rows(float* h, const float* o, float* x, const float* w, const float* b,
+                 int rows, int n, float eps) {
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int r = 0; r < rows; r++) {
+        float* hr = h + (size_t)r*n;
+        float* xr = x + (size_t)r*n;
+#if defined(__riscv_v_intrinsic)
+        const size_t vmax = __riscv_vsetvlmax_e64m8();
+        vfloat64m8_t acc = __riscv_vfmv_v_f_f64m8(0.0, vmax);
+        for (size_t i = 0, vl; i < (size_t)n; i += vl) {
+            vl = __riscv_vsetvl_e32m4((size_t)n - i);
+            vfloat32m4_t v = __riscv_vle32_v_f32m4(hr + i, vl);
+            if (o) {
+                v = __riscv_vfadd_vv_f32m4(v, __riscv_vle32_v_f32m4(o + (size_t)r*n + i, vl), vl);
+                __riscv_vse32_v_f32m4(hr + i, v, vl);
+            }
+            acc = __riscv_vfwadd_wv_f64m8_tu(acc, acc, v, vl);
+        }
+        const double mean = __riscv_vfmv_f_s_f64m1_f64(
+            __riscv_vfredusum_vs_f64m8_f64m1(acc, __riscv_vfmv_v_f_f64m1(0.0, 1), vmax))/n;
+        acc = __riscv_vfmv_v_f_f64m8(0.0, vmax);
+        for (size_t i = 0, vl; i < (size_t)n; i += vl) {
+            vl = __riscv_vsetvl_e32m4((size_t)n - i);
+            const vfloat64m8_t d = __riscv_vfsub_vf_f64m8(
+                __riscv_vfwcvt_f_f_v_f64m8(__riscv_vle32_v_f32m4(hr + i, vl), vl), mean, vl);
+            acc = __riscv_vfmacc_vv_f64m8_tu(acc, d, d, vl);
+        }
+        const double var = __riscv_vfmv_f_s_f64m1_f64(
+            __riscv_vfredusum_vs_f64m8_f64m1(acc, __riscv_vfmv_v_f_f64m1(0.0, 1), vmax));
+        const float inv = (float)(1.0/std::sqrt(var/n + eps));
+        for (size_t i = 0, vl; i < (size_t)n; i += vl) {
+            vl = __riscv_vsetvl_e32m4((size_t)n - i);
+            const vfloat32m4_t d = __riscv_vfncvt_f_f_w_f32m4(__riscv_vfsub_vf_f64m8(
+                __riscv_vfwcvt_f_f_v_f64m8(__riscv_vle32_v_f32m4(hr + i, vl), vl), mean, vl), vl);
+            __riscv_vse32_v_f32m4(xr + i, __riscv_vfmadd_vv_f32m4(__riscv_vfmul_vf_f32m4(d, inv, vl),
+                __riscv_vle32_v_f32m4(w + i, vl), __riscv_vle32_v_f32m4(b + i, vl), vl), vl);
+        }
+#else
+        if (o) for (int i = 0; i < n; i++) hr[i] += o[(size_t)r*n + i];
+        double mean = 0.0;
+        for (int i = 0; i < n; i++) mean += hr[i];
+        mean /= n;
+        double var = 0.0;
+        for (int i = 0; i < n; i++) { const double d = hr[i] - mean; var += d*d; }
+        const float inv = (float)(1.0/std::sqrt(var/n + eps));
+        for (int i = 0; i < n; i++) xr[i] = ((float)(hr[i] - mean))*inv*w[i] + b[i];
+#endif
+    }
+}
+
+// u = rms_norm(relu(g)^2*u)*w: relu2_gate and rms_rows in one pass. The gated
+// row stays in a per-thread buffer, so g is only read (same arithmetic as the
+// two separate passes).
+void relu2_rms_rows(const float* g, float* u, const float* w, int rows, int n, float eps) {
+#if defined(_OPENMP)
+    #pragma omp parallel
+#endif
+  {
+    std::vector<float> buf(n);
+    float* b = buf.data();
+#if defined(_OPENMP)
+    #pragma omp for schedule(static)
+#endif
+    for (int r = 0; r < rows; r++) {
+        const float* gr = g + (size_t)r*n;
+        float* ur = u + (size_t)r*n;
+#if defined(__riscv_v_intrinsic)
+        const size_t vmax = __riscv_vsetvlmax_e32m8();
+        vfloat32m8_t acc = __riscv_vfmv_v_f_f32m8(0.0f, vmax);
+        for (size_t i = 0, vl; i < (size_t)n; i += vl) {
+            vl = __riscv_vsetvl_e32m8((size_t)n - i);
+            const vfloat32m8_t rl = __riscv_vfmax_vf_f32m8(__riscv_vle32_v_f32m8(gr + i, vl), 0.0f, vl);
+            const vfloat32m8_t v = __riscv_vfmul_vv_f32m8(__riscv_vfmul_vv_f32m8(rl, rl, vl),
+                                                          __riscv_vle32_v_f32m8(ur + i, vl), vl);
+            __riscv_vse32_v_f32m8(b + i, v, vl);
+            acc = __riscv_vfmacc_vv_f32m8_tu(acc, v, v, vl);
+        }
+        const float ss = __riscv_vfmv_f_s_f32m1_f32(
+            __riscv_vfredusum_vs_f32m8_f32m1(acc, __riscv_vfmv_v_f_f32m1(0.0f, 1), vmax));
+        const float inv = 1.0f/std::sqrt(ss/(float)n + eps);
+        for (size_t i = 0, vl; i < (size_t)n; i += vl) {
+            vl = __riscv_vsetvl_e32m8((size_t)n - i);
+            __riscv_vse32_v_f32m8(ur + i, __riscv_vfmul_vv_f32m8(__riscv_vfmul_vf_f32m8(
+                __riscv_vle32_v_f32m8(b + i, vl), inv, vl), __riscv_vle32_v_f32m8(w + i, vl), vl), vl);
+        }
+#else
+        double ss = 0.0;
+        for (int i = 0; i < n; i++) {
+            const float rl = gr[i] > 0.0f ? gr[i] : 0.0f;
+            b[i] = rl*rl*ur[i];
+            ss += (double)b[i]*b[i];
+        }
+        const float inv = (float)(1.0/std::sqrt(ss/n + eps));
+        for (int i = 0; i < n; i++) ur[i] = b[i]*inv*w[i];
+#endif
+    }
+  }
+}
+
 // NeoX RoPE with cos/sin tables [rows][hd/2] computed once per call, as rope_neox.
 void rope_rows(float* x, const float* ct, const float* st, int rows, int heads, int hd) {
     const int half = hd/2;
@@ -99,6 +229,17 @@ void rope_rows(float* x, const float* ct, const float* st, int rows, int heads, 
 double ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
+
+// Adds the time since the last lap to part[p].
+struct Laps {
+    double* part;
+    std::chrono::steady_clock::time_point t = std::chrono::steady_clock::now();
+    void operator()(int p) {
+        const auto n = std::chrono::steady_clock::now();
+        part[p] += std::chrono::duration<double, std::milli>(n - t).count();
+        t = n;
+    }
+};
 
 // vla.cpp's int2 "ladder" layout (scripts/convert_bitvla_to_gguf.py there,
 // pack_ladder_int2): 16 ternary values per 4-byte slot, slot order
@@ -295,42 +436,72 @@ bool BitvlaModel::load(const std::string& path) {
     return (bool)eb;
 }
 
-void BitvlaModel::encode_view(const uint8_t* rgb, float* out) {
+void BitvlaModel::encode_views(const uint8_t* frames, int n_views, float* out) {
     const int H = cfg.img, P = cfg.patch, G = H/P, NP = cfg.n_patches(), PD = cfg.patch_dim();
     const int D = cfg.vit_hidden, NH = cfg.vit_heads, HD = D/NH, I = cfg.vit_inter, LH = cfg.lm_hidden;
+    // All views go through the matrix products together (each weight panel is
+    // fetched once for every view's rows); attention stays within a view.
+    const int R = n_views*NP;
+    const size_t view_bytes = (size_t)H*H*3;
 
-    // patches [NP][c, kh, kw], pixels mapped to [-1, 1] (SigLIP mean = std = 0.5)
-    std::vector<float> patches((size_t)NP*PD);
-    for (int pi = 0; pi < G; pi++)
-        for (int pj = 0; pj < G; pj++) {
-            float* dst = patches.data() + (size_t)(pi*G + pj)*PD;
-            for (int ch = 0; ch < 3; ch++)
-                for (int kh = 0; kh < P; kh++)
-                    for (int kw = 0; kw < P; kw++)
-                        *dst++ = rgb[((size_t)(pi*P + kh)*H + pj*P + kw)*3 + ch]/127.5f - 1.0f;
-        }
-    std::vector<float> h((size_t)NP*D), x((size_t)NP*D), q(h.size()), k(h.size()), v(h.size()),
-                       a(h.size()), f((size_t)NP*I);
-    patch_lin.forward(h.data(), patches.data(), NP);
-    for (size_t i = 0; i < h.size(); i++) h[i] += pos[i];
+    // patches [R][c, kh, kw], pixels mapped to [-1, 1] (SigLIP mean = std = 0.5)
+    std::vector<float> patches((size_t)R*PD);
+    for (int vw = 0; vw < n_views; vw++) {
+        const uint8_t* rgb = frames + vw*view_bytes;
+        for (int pi = 0; pi < G; pi++)
+            for (int pj = 0; pj < G; pj++) {
+                float* dst = patches.data() + (size_t)(vw*NP + pi*G + pj)*PD;
+                for (int ch = 0; ch < 3; ch++)
+                    for (int kh = 0; kh < P; kh++)
+                        for (int kw = 0; kw < P; kw++)
+                            *dst++ = rgb[((size_t)(pi*P + kh)*H + pj*P + kw)*3 + ch]/127.5f - 1.0f;
+            }
+    }
+    std::vector<float> h((size_t)R*D), x((size_t)R*D), q(h.size()), k(h.size()), v(h.size()),
+                       a(h.size()), f((size_t)R*I);
+    Laps lap{tm.part};
+    patch_lin.forward(h.data(), patches.data(), R);
+    for (int vw = 0; vw < n_views; vw++)
+        for (size_t i = 0; i < (size_t)NP*D; i++) h[(size_t)vw*NP*D + i] += pos[i];
+    lap(V_PATCH);
 
     const float scale = 1.0f/std::sqrt((float)HD);
-    for (const VitLayer& w : vit) {
-        layernorm(x.data(), h.data(), w.ln1w, w.ln1b, NP, D, cfg.vit_eps);
-        nn::Linear::forward_rows({{&w.q, q.data()}, {&w.k, k.data()}, {&w.v, v.data()}}, x.data(), NP);
-        gqa_attention_dense(a.data(), q.data(), k.data(), v.data(), NP, NP, NH, NH, HD, scale);
-        nn::Linear::forward_rows({{&w.o, x.data()}}, a.data(), NP);
-        add_into(h.data(), x.data(), h.size());
-        layernorm(x.data(), h.data(), w.ln2w, w.ln2b, NP, D, cfg.vit_eps);
-        nn::Linear::forward_rows({{&w.fc1, f.data()}}, x.data(), NP);
-        gelu_tanh(f.data(), NP*I);
-        nn::Linear::forward_rows({{&w.fc2, x.data()}}, f.data(), NP);
-        add_into(h.data(), x.data(), h.size());
+    add_ln_rows(h.data(), nullptr, x.data(), vit[0].ln1w, vit[0].ln1b, R, D, cfg.vit_eps);
+    lap(V_NORM);
+    for (size_t L = 0; L < vit.size(); L++) {
+        const VitLayer& w = vit[L];
+        nn::Linear::forward_rows({{&w.q, q.data()}, {&w.k, k.data()}, {&w.v, v.data()}}, x.data(), R);
+        lap(V_QKV);
+        for (int vw = 0; vw < n_views; vw++) {
+            const size_t o = (size_t)vw*NP*D;
+            gqa_attention_dense(a.data() + o, q.data() + o, k.data() + o, v.data() + o, NP, NP, NH, NH, HD, scale);
+        }
+        lap(V_ATTN);
+        nn::Linear::forward_rows({{&w.o, x.data()}}, a.data(), R);
+        lap(V_O);
+        add_ln_rows(h.data(), x.data(), x.data(), w.ln2w, w.ln2b, R, D, cfg.vit_eps);
+        lap(V_ADD);
+        nn::Linear::forward_rows({{&w.fc1, f.data()}}, x.data(), R);
+        lap(V_FC1);
+        gelu_tanh(f.data(), R*I);
+        lap(V_GELU);
+        nn::Linear::forward_rows({{&w.fc2, x.data()}}, f.data(), R);
+        lap(V_FC2);
+        // the residual add with the next layer's first norm
+        if (L + 1 < vit.size())
+            add_ln_rows(h.data(), x.data(), x.data(), vit[L + 1].ln1w, vit[L + 1].ln1b, R, D, cfg.vit_eps);
+        else
+            add_into(h.data(), x.data(), h.size());
+        lap(V_ADD);
     }
+    // the projector per view: its fp16 GEMM is faster on 256 rows than on 512
     std::vector<float> m((size_t)NP*LH);
-    mm1.forward(m.data(), h.data(), NP);
-    gelu_erf(m.data(), NP*LH);
-    mm2.forward(out, m.data(), NP);
+    for (int vw = 0; vw < n_views; vw++) {
+        mm1.forward(m.data(), h.data() + (size_t)vw*NP*D, NP);
+        gelu_erf(m.data(), NP*LH);
+        mm2.forward(out + (size_t)vw*NP*LH, m.data(), NP);
+    }
+    lap(V_PROJ);
 }
 
 void BitvlaModel::lm_forward(std::vector<float>& h, int seq) {
@@ -346,26 +517,38 @@ void BitvlaModel::lm_forward(std::vector<float>& h, int seq) {
         }
     std::vector<float> x((size_t)seq*D), q((size_t)seq*QF), k((size_t)seq*KVF), v((size_t)seq*KVF),
                        a((size_t)seq*QF), s((size_t)seq*QF), g((size_t)seq*I), u((size_t)seq*I), o((size_t)seq*D);
-    for (const LmLayer& w : lm) {
-        rms_rows(x.data(), h.data(), w.attn_norm, seq, D, cfg.rms_eps);
+    Laps lap{tm.part};
+    rms_rows(x.data(), h.data(), lm[0].attn_norm, seq, D, cfg.rms_eps);
+    lap(L_NORM);
+    for (size_t L = 0; L < lm.size(); L++) {
+        const LmLayer& w = lm[L];
         nn::Linear::forward_rows({{&w.q, q.data()}, {&w.k, k.data()}, {&w.v, v.data()}}, x.data(), seq);
+        lap(L_QKV);
         rope_rows(q.data(), ct.data(), st.data(), seq, cfg.n_q, cfg.head_dim);
         rope_rows(k.data(), ct.data(), st.data(), seq, cfg.n_kv, cfg.head_dim);
+        lap(L_ROPE);
         // bidirectional: OFT decodes the whole action chunk in one pass
         gqa_attention_dense(a.data(), q.data(), k.data(), v.data(), seq, seq, cfg.n_q, cfg.n_kv,
                             cfg.head_dim, scale);
+        lap(L_ATTN);
         rms_rows(s.data(), a.data(), w.attn_sub, seq, QF, cfg.rms_eps);
+        lap(L_NORM);
         nn::Linear::forward_rows({{&w.o, o.data()}}, s.data(), seq);
-        add_into(h.data(), o.data(), h.size());
+        lap(L_O);
+        add_rms_rows(h.data(), o.data(), x.data(), w.ffn_norm, seq, D, cfg.rms_eps);
+        lap(L_ADD);
 
-        rms_rows(x.data(), h.data(), w.ffn_norm, seq, D, cfg.rms_eps);
         nn::Linear::forward_rows({{&w.gate, g.data()}, {&w.up, u.data()}}, x.data(), seq);
-        relu2_gate(g.data(), u.data(), g.size());
-        rms_rows(u.data(), g.data(), w.ffn_sub, seq, I, cfg.rms_eps);
+        lap(L_GATEUP);
+        relu2_rms_rows(g.data(), u.data(), w.ffn_sub, seq, I, cfg.rms_eps);
+        lap(L_RELU2);
         nn::Linear::forward_rows({{&w.down, o.data()}}, u.data(), seq);
-        add_into(h.data(), o.data(), h.size());
+        lap(L_DOWN);
+        // the residual add with the next layer's attention norm (or the final norm)
+        add_rms_rows(h.data(), o.data(), x.data(), L + 1 < lm.size() ? lm[L + 1].attn_norm : out_norm,
+                     seq, D, cfg.rms_eps);
+        lap(L_ADD);
     }
-    rms_rows(x.data(), h.data(), out_norm, seq, D, cfg.rms_eps);
     h.swap(x);
 }
 
@@ -386,11 +569,10 @@ bool BitvlaModel::predict(const uint8_t* frames, int n_views, const int32_t* tok
         return false;
     }
 
+    for (double& p : tm.part) p = 0;
     auto t0 = std::chrono::steady_clock::now();
     tr.img_embeds.resize((size_t)n_views*NP*LH);
-    const size_t view_bytes = (size_t)cfg.img*cfg.img*3;
-    for (int v = 0; v < n_views; v++)
-        encode_view(frames + v*view_bytes, tr.img_embeds.data() + (size_t)v*NP*LH);
+    encode_views(frames, n_views, tr.img_embeds.data());
     tm.vision_ms = ms_since(t0);
 
     // proprio projector

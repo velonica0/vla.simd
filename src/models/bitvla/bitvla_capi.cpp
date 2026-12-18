@@ -64,6 +64,7 @@ int32_t vla_bitvla_tensor(void* h, int32_t which, float* out, int32_t max_elems)
         case VLA_BITVLA_ACTIONS_NORM: v = &t.actions_norm; break;
         case VLA_BITVLA_TIMES_MS:
             times = {(float)m->times().vision_ms, (float)m->times().lm_ms, (float)m->times().head_ms};
+            for (double p : m->times().part) times.push_back((float)p);
             v = &times;
             break;
         default: return VLA_ERR_ARG;
