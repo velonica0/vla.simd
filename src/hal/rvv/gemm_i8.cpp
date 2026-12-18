@@ -31,6 +31,7 @@
 #include "../../ops/quant_ops.h"
 #include "../../ops/lm_ops.h"
 #include <riscv_vector.h>
+#include <atomic>
 #include <csetjmp>
 #include <csignal>
 #include <cstdio>
@@ -620,6 +621,25 @@ inline void i8_epi_to(float* dst, size_t ld, size_t col, const int32_t* c, const
 
 } // namespace
 
+namespace {
+
+// Spin barrier for the threads of one cluster: they sit on dedicated cores, and
+// a futex round trip would cost more than the work between two barriers.
+struct alignas(64) SpinBarrier {
+    std::atomic<int> count{0}, gen{0};
+    void wait(int n) {
+        const int g = gen.load(std::memory_order_acquire);
+        if (count.fetch_add(1, std::memory_order_acq_rel) + 1 == n) {
+            count.store(0, std::memory_order_relaxed);
+            gen.store(g + 1, std::memory_order_release);
+        } else {
+            while (gen.load(std::memory_order_acquire) == g) {}
+        }
+    }
+};
+
+} // namespace
+
 void ime_f32_linear_i8(const ImeI8F32Job* jobs, int n_jobs, const float* x, int rows, int K) {
     const int MB = (rows + 31)/32;
     const size_t KS = (size_t)K/16, astep = KS*4*128;
@@ -629,22 +649,15 @@ void ime_f32_linear_i8(const ImeI8F32Job* jobs, int n_jobs, const float* x, int 
 #else
     const int nt = 1;
 #endif
-    // As ime_f16_linear_i8: each thread quantizes a chunk of row blocks into its
-    // TCM block and runs weight panels over it; the cells (row block, panel) are
-    // split evenly and statically, block-major. The difference is the output: a
-    // cell's fp32 rows are 64 bytes each, and stored straight into a wide
-    // [rows][N] matrix they cost more than the GEMM (BitNet's gate/up, N = 13824).
-    // So the cells of SG panels go to a per-thread stage and leave as one
-    // SG*64-byte run per row: 30% off BitVLA's int8 layers at 8 threads. Reading
-    // each weight from DRAM only once instead (a column split, K-blocked through
-    // the TCM) was slower, and giving each cluster half the panels gained under
-    // 10% before staging and nothing after.
     int total_nb = 0;
     for (int j=0; j<n_jobs; j++) total_nb += jobs[j].N/16;
-    auto run = [&](int b0, int bn, int p0, int p1) {
-        static thread_local avec<float> stage;
+
+    // Per thread: a TCM block (or a heap buffer of its size) for quantized rows,
+    // their scale tiles, a stage for the fp32 output of SG panels.
+    struct Ctx { int8_t* buf; float* scs; float* stage; int8_t* row8; int cap; };
+    auto ctx = [&]() {
+        static thread_local avec<float> stage, scs;
         static thread_local avec<int8_t> heap, row8;
-        static thread_local avec<float> scs;
         if (row8.size() < (size_t)K) row8.resize((size_t)K);
         size_t tb = 0;
         int8_t* buf = static_cast<int8_t*>(ime_tcm_bytes(&tb));
@@ -656,37 +669,88 @@ void ime_f32_linear_i8(const ImeI8F32Job* jobs, int n_jobs, const float* x, int 
         }
         if (scs.size() < (size_t)cap*256) scs.resize((size_t)cap*256);
         if (stage.size() < (size_t)cap*32*SG*16) stage.resize((size_t)cap*32*SG*16);
-        for (int c0=b0; c0<b0+bn; c0+=cap) {
-            const int cn = std::min(cap, b0 + bn - c0);
+        return Ctx{buf, scs.data(), stage.data(), row8.data(), cap};
+    };
+    auto quant = [&](const Ctx& c, int c0, int cn) {
+        for (int i=0; i<cn; i++)
+            quant_rows_f32(c.buf + (size_t)i*astep, c.scs + (size_t)i*256, x + (size_t)(c0 + i)*32*K,
+                           std::min(32, rows - (c0 + i)*32), K, KS, c.row8);
+    };
+    // Panels [g0, g0+gn) of one job over the cn quantized blocks starting at c0:
+    // cells into the stage, then one gn*64-byte run per output row. A cell's fp32
+    // rows are 64 bytes each, and stored straight into a wide [rows][N] matrix
+    // they cost more than the GEMM (BitNet's gate/up, N = 13824): staging took
+    // 30% off BitVLA's int8 layers.
+    auto group = [&](const Ctx& c, const ImeI8F32Job& job, int g0, int gn, int c0, int cn) {
+        const int8_t* Wt = job.Wq + i8_ime_offset(job.N, K);
+        for (int nb=g0; nb<g0+gn; nb++)
             for (int i=0; i<cn; i++) {
-                const int mb = c0 + i;
-                quant_rows_f32(buf + (size_t)i*astep, scs.data() + (size_t)i*256, x + (size_t)mb*32*K,
-                               std::min(32, rows - mb*32), K, KS, row8.data());
+                alignas(128) int32_t acc[8*64];
+                i8_tile(acc, c.buf + (size_t)i*astep, Wt + (size_t)nb*KS*256, KS, 128, 64, 0);
+                i8_epi_to(c.stage + (size_t)i*32*SG*16, (size_t)SG*16, (size_t)(nb - g0)*16, acc,
+                          c.scs + (size_t)i*256, job, nb, std::min(32, rows - (c0 + i)*32));
             }
-            int base = 0;
-            for (int j=0; j<n_jobs; j++) {
-                const ImeI8F32Job& job = jobs[j];
-                const int NB = job.N/16;
-                const int nb0 = std::max(p0 - base, 0), nb1 = std::min(p1 - base, NB);
-                base += NB;
-                const int8_t* Wt = job.Wq + i8_ime_offset(job.N, K);
-                for (int g0=nb0; g0<nb1; g0+=SG) {
-                    const int gn = std::min(SG, nb1 - g0);
-                    for (int nb=g0; nb<g0+gn; nb++)
-                        for (int i=0; i<cn; i++) {
-                            alignas(128) int32_t c[8*64];
-                            i8_tile(c, buf + (size_t)i*astep, Wt + (size_t)nb*KS*256, KS, 128, 64, 0);
-                            i8_epi_to(stage.data() + (size_t)i*32*SG*16, (size_t)SG*16, (size_t)(nb - g0)*16, c,
-                                      scs.data() + (size_t)i*256, job, nb, std::min(32, rows - (c0 + i)*32));
-                        }
-                    for (int i=0; i<cn; i++) {
-                        const int n = std::min(32, rows - (c0 + i)*32);
-                        for (int r=0; r<n; r++)
-                            std::memcpy(job.out + ((size_t)(c0 + i)*32 + r)*job.N + (size_t)g0*16,
-                                        stage.data() + ((size_t)i*32 + r)*SG*16, (size_t)gn*64);
-                    }
-                }
+        for (int i=0; i<cn; i++) {
+            const int n = std::min(32, rows - (c0 + i)*32);
+            for (int r=0; r<n; r++)
+                std::memcpy(job.out + ((size_t)(c0 + i)*32 + r)*job.N + (size_t)g0*16,
+                            c.stage + ((size_t)i*32 + r)*SG*16, (size_t)gn*64);
+        }
+    };
+    // Panels [p0, p1) of the flattened job list, SG at a time (a group never spans jobs).
+    auto sweep = [&](const Ctx& c, int p0, int p1, int c0, int cn, SpinBarrier* bar, int nbar) {
+        int base = 0;
+        for (int j=0; j<n_jobs; j++) {
+            const int NB = jobs[j].N/16;
+            const int nb0 = std::max(p0 - base, 0), nb1 = std::min(p1 - base, NB);
+            base += NB;
+            for (int g0=nb0; g0<nb1; g0+=SG) {
+                if (cn > 0) group(c, jobs[j], g0, std::min(SG, nb1 - g0), c0, cn);
+                if (bar) bar->wait(nbar);
             }
+        }
+    };
+
+    // Weights from DRAM are what bounds this GEMM: a weight byte serves only the
+    // rows one thread holds in TCM (128 at K = 2560, 32 at K = 6912), so threads
+    // that sweep the panels on their own each stream nearly all of them. The four
+    // cores of a cluster share an L2, and when they walk the same panels at the
+    // same time it fetches each panel once for all four (3.2x the throughput of
+    // private streams in a probe). So each cluster (threads alternate between the
+    // clusters) takes half the panels, its threads split the rows, and a spin
+    // barrier after every group of SG panels keeps them in step.
+    // Below about 8 MB of weights (BitVLA's vision layers) the barriers cost more
+    // than the shared fetches save, and the plain split below is kept.
+    const int groups = 2, ng = nt/groups;
+    const size_t wbytes = (size_t)total_nb*16*K;
+    if (nt >= 4 && nt%2 == 0 && MB >= ng && total_nb >= 2*SG && wbytes >= ((size_t)8 << 20)) {
+        static SpinBarrier bars[2];
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(static, 1) num_threads(nt)
+#endif
+        for (int t=0; t<nt; t++) {
+            const int g = t%groups, tg = t/groups;
+            const int q0 = (int)((long)total_nb*g/groups), q1 = (int)((long)total_nb*(g + 1)/groups);
+            const int b0 = (int)((long)MB*tg/ng), b1 = (int)((long)MB*(tg + 1)/ng);
+            const Ctx c = ctx();
+            // every thread of the cluster runs the same number of passes, so the barriers match
+            const int most = (MB + ng - 1)/ng, passes = (most + c.cap - 1)/c.cap;
+            for (int ps=0; ps<passes; ps++) {
+                const int c0 = b0 + ps*c.cap, cn = std::max(0, std::min(c.cap, b1 - c0));
+                if (cn > 0) quant(c, c0, cn);
+                sweep(c, q0, q1, c0, cn, &bars[g], ng);
+            }
+        }
+        return;
+    }
+
+    // Otherwise the cells (row block, panel) are split evenly and statically, block-major.
+    auto run = [&](int b0, int bn, int p0, int p1) {
+        const Ctx c = ctx();
+        for (int c0=b0; c0<b0+bn; c0+=c.cap) {
+            const int cn = std::min(c.cap, b0 + bn - c0);
+            quant(c, c0, cn);
+            sweep(c, p0, p1, c0, cn, nullptr, 0);
         }
     };
     const long cells = (long)MB*total_nb;
