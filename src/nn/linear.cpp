@@ -120,7 +120,7 @@ bool Linear::init_int8() {
     Wq = (const int8_t*)packed_i8.data();
     i8_ws_tiles.clear();
     i8_bias_tiles.clear();
-    if (ime_f16_i8_ok() && N%16 == 0) {
+    if ((ime_f16_i8_ok() || ime_f32_i8_ok()) && N%16 == 0) {
         i8_ws_tiles.resize((size_t)N*8);
         i8_bias_tiles.resize((size_t)N*8);
         ime_f16_bias_tiles(i8_ws_tiles.data(), wscale.data(), N);
@@ -147,6 +147,18 @@ bool Linear::init_int8() {
     return true;
 }
 
+bool Linear::init_int8_from(const float* W_, const float* bias_, int N_, int K_, Role role_) {
+    // Generic: no fp32 panels or IME tiles are packed only to be dropped again.
+    init(W_, bias_, N_, K_, Role::Generic);
+    if (init_int8()) {
+        W = nullptr;
+        return true;
+    }
+    deq.assign(W_, W_ + (size_t)N_*K_);
+    init(deq.data(), bias_, N_, K_, role_);
+    return false;
+}
+
 // Linear::init_bf16 / bf16_keeps_raw live in linear_bf16.cpp (linked last):
 // load-time-only code here shifted the hot nn objects and measurably slowed
 // the Cortex-A72 attention path.
@@ -169,6 +181,21 @@ void Linear::forward_tiles(std::initializer_list<TileJob> jobs, const uint16_t* 
     }
     if (nf) ime_f16_linear(fj, nf, x, rows, K);
     if (ni) ime_f16_linear_i8(ij, ni, x, rows, K);
+}
+
+void Linear::forward_rows(std::initializer_list<RowJob> jobs, const float* x, int rows) {
+    ImeI8F32Job ij[4];
+    int ni = 0, K = 0;
+    for (const RowJob& j : jobs) {
+        const Linear& l = *j.l;
+        if (ni < 4 && l.Wq && !l.i8_ws_tiles.empty() && l.K%16 == 0 && ime_f32_i8_ok()) {
+            ij[ni++] = {j.out, l.Wq, l.i8_ws_tiles.data(), l.i8_bias_tiles.data(), l.N};
+            K = l.K;
+        } else {
+            l.forward(j.out, x, rows);
+        }
+    }
+    if (ni) ime_f32_linear_i8(ij, ni, x, rows, K);
 }
 
 void Linear::forward(float* out, const float* x, int seq) const {

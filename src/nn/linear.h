@@ -52,6 +52,14 @@ struct Linear {
     // enable unconditionally and still get a working model.
     bool init_int8();
 
+    // init() + init_int8() from a transient fp32 W: the int8 panels are the
+    // only copy kept, so W may be freed on return (bias must still outlive the
+    // layer). For checkpoints whose weights are already integer-valued up to a
+    // row scale (BitNet's ternary BitLinears), where the per-row quantization
+    // is exact. Without an int8 kernel the layer keeps an owned fp32 copy and
+    // returns false, so it still computes, in fp32.
+    bool init_int8_from(const float* W, const float* bias, int N, int K, Role role);
+
     // out [seq, N] = x [seq, K] * W^T + bias
     void forward(float* out, const float* x, int seq) const;
     bool is_int8() const { return Wq != nullptr; }
@@ -100,6 +108,12 @@ struct Linear {
     bool tile_ok() const { return f16_ok() || i8_tile_ok(); }
     struct TileJob { const Linear* l; uint16_t* out; };
     static void forward_tiles(std::initializer_list<TileJob> jobs, const uint16_t* x, int rows);
+
+    // Several layers over one fp32 input x [rows][K], each writing its own fp32
+    // out [rows][N]. Int8 layers on the A100 cores run as one ime_f32_linear_i8
+    // call (the rows quantized once, into TCM); any other layer is forward().
+    struct RowJob { const Linear* l; float* out; };
+    static void forward_rows(std::initializer_list<RowJob> jobs, const float* x, int rows);
 
     int N = 0, K = 0;
 

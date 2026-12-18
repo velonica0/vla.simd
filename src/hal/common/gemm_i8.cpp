@@ -354,6 +354,8 @@ void dense_linear_i8_pre(float* out, const int8_t* xq, const float* ascale,
 #if !(TCPU_HAL_RVV && TCPU_RVV_IME_I8)
 bool ime_f16_i8_ok() { return false; }
 void ime_f16_linear_i8(const ImeI8Job*, int, const uint16_t*, int, int) { std::abort(); }
+bool ime_f32_i8_ok() { return false; }
+void ime_f32_linear_i8(const ImeI8F32Job*, int, const float*, int, int) { std::abort(); }
 #endif
 
 } // namespace tcpu

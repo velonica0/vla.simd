@@ -203,6 +203,35 @@ typedef enum {
  * returns the element count). */
 VLA_API int32_t vla_turbovla_tensor(void* h, int32_t which, float* out, int32_t max_elems);
 
+/* ------------------------------------------------------------- BitVLA ----- */
+/* BitVLA (W1.58-A8, OpenVLA-OFT parallel decoding) from vla.cpp's int2-packed
+ * GGUF. Every BitLinear runs on the W8A8 int8 kernel (vmadot on the K3's A100
+ * cores). The prompt comes tokenized, as vla.cpp's client sends it: one
+ * image_id per patch of every view and one proprio_id, in place. frames:
+ * n_views x [img, img, 3] uint8 RGB. state: proprio_dim values, already
+ * normalized. actions: [chunk, action_dim], un-normalized with the checkpoint's
+ * q01/q99 where its mask is set (the gripper is left raw, as vla-server does). */
+VLA_API void*   vla_bitvla_load(const char* model_dir);
+VLA_API void    vla_bitvla_free(void* h);
+VLA_API int32_t vla_bitvla_chunk(void* h);
+VLA_API int32_t vla_bitvla_action_dim(void* h);
+VLA_API int32_t vla_bitvla_proprio_dim(void* h);
+VLA_API int32_t vla_bitvla_img_size(void* h);
+VLA_API int32_t vla_bitvla_n_patches(void* h);    /* per view */
+VLA_API int32_t vla_bitvla_int8_layers(void* h);  /* BitLinears on the int8 kernel */
+VLA_API int32_t vla_bitvla_predict(void* h, const uint8_t* frames, int32_t n_views,
+                                   const int32_t* tokens, int32_t n_tokens,
+                                   const float* state, float* actions);
+typedef enum {
+    VLA_BITVLA_IMG_EMBEDS   = 0,  /* [n_views*n_patches, lm_hidden] */
+    VLA_BITVLA_PROPRIO      = 1,  /* [lm_hidden]                    */
+    VLA_BITVLA_AH_INPUT     = 2,  /* [chunk, action_dim*lm_hidden]  */
+    VLA_BITVLA_ACTIONS_NORM = 3,  /* [chunk, action_dim]            */
+    VLA_BITVLA_TIMES_MS     = 4   /* [vision, lm, head]             */
+} vla_bitvla_tensor_id;
+/* As vla_turbovla_tensor, for the last predict on this handle. */
+VLA_API int32_t vla_bitvla_tensor(void* h, int32_t which, float* out, int32_t max_elems);
+
 /* ---------------------------------------------------------------------------
  * IMPACT - Instruction-Modulated Perception + ACTion chunking.
  *

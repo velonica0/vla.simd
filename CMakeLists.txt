@@ -217,6 +217,7 @@ add_library(tcpu_io STATIC
   src/io/gguf_smolvla.cpp
   src/io/gguf_turbovla.cpp
   src/io/gguf_octo.cpp
+  src/io/gguf_bitvla.cpp
   src/io/gguf_vla_simd.cpp)
 target_link_libraries(tcpu_io PUBLIC vla_flags)
 
@@ -292,6 +293,10 @@ add_library(tcpu_turbovla STATIC
   src/models/turbovla/turbovla_model.cpp)
 target_link_libraries(tcpu_turbovla PUBLIC tcpu_ops tcpu_tokenizer)
 
+add_library(tcpu_bitvla STATIC
+  src/models/bitvla/bitvla_model.cpp)
+target_link_libraries(tcpu_bitvla PUBLIC tcpu_ops)
+
 add_library(tcpu_impact STATIC
   src/models/impact/t5_text.cpp
   src/models/impact/impact_model.cpp)
@@ -335,6 +340,7 @@ vla_add_shared(vla_simd_octo    src/models/octo/octo_capi.cpp       tcpu_octo)
 vla_add_shared(vla_simd_act     src/models/act/act_capi.cpp         tcpu_act)
 vla_add_shared(vla_simd_smolvla src/models/smolvla/smolvla_capi.cpp tcpu_smolvla)
 vla_add_shared(vla_simd_turbovla src/models/turbovla/turbovla_capi.cpp tcpu_turbovla)
+vla_add_shared(vla_simd_bitvla  src/models/bitvla/bitvla_capi.cpp   tcpu_bitvla)
 vla_add_shared(vla_simd_impact  src/models/impact/impact_capi.cpp    tcpu_impact)
 vla_add_shared(vla_simd_diffusion src/models/diffusion/diffusion_capi.cpp tcpu_diffusion)
 

@@ -560,6 +560,129 @@ void ime_f16_linear_i8(const ImeI8Job* jobs, int n_jobs, const uint16_t* x16, in
     }
 }
 
+// ---- the same with fp32 activations on both sides ----
+bool ime_f32_i8_ok() { return tile_m() == 8 && ime_available(); }
+
+namespace {
+
+// Up to 32 fp32 rows x [n][K] (row stride K) -> one activation block d
+// [KS][4][8 rows][16 k] and the rows' scales as tiles sc [4][8 rows][8]; rows
+// past n quantize to zero. Per-token absmax/127, round to nearest even, as
+// quantize_act_i8. row8 is K bytes of scratch.
+void quant_rows_f32(int8_t* d, float* sc, const float* x, int n, int K, size_t KS, int8_t* row8) {
+    const size_t vmax = __riscv_vsetvlmax_e32m8();
+    for (int r=0; r<32; r++) {
+        const int t = r/8, i = r%8;
+        float s1 = 0.0f;
+        if (r < n) {
+            const float* xr = x + (size_t)r*K;
+            vfloat32m8_t mx = __riscv_vfmv_v_f_f32m8(0.0f, vmax);
+            for (size_t k=0, vl; k<(size_t)K; k+=vl) {
+                vl = __riscv_vsetvl_e32m8((size_t)K - k);
+                mx = __riscv_vfmax_vv_f32m8_tu(mx, mx, __riscv_vfabs_v_f32m8(__riscv_vle32_v_f32m8(xr + k, vl), vl), vl);
+            }
+            const float amax = __riscv_vfmv_f_s_f32m1_f32(
+                __riscv_vfredmax_vs_f32m8_f32m1(mx, __riscv_vfmv_v_f_f32m1(0.0f, 1), vmax));
+            s1 = amax > 0.0f ? std::max(amax/127.0f, std::numeric_limits<float>::min()) : 1.0f;
+            const float inv = 1.0f/s1;
+            for (size_t k=0, vl; k<(size_t)K; k+=vl) {
+                vl = __riscv_vsetvl_e32m8((size_t)K - k);
+                const vint32m8_t q = __riscv_vfcvt_x_f_v_i32m8(__riscv_vfmul_vf_f32m8(__riscv_vle32_v_f32m8(xr + k, vl), inv, vl), vl);
+                const vint16m4_t q16 = __riscv_vnclip_wx_i16m4(q, 0, __RISCV_VXRM_RNU, vl);
+                __riscv_vse8_v_i8m2(row8 + k, __riscv_vnclip_wx_i8m2(q16, 0, __RISCV_VXRM_RNU, vl), vl);
+            }
+            for (size_t ks=0; ks<KS; ks++) std::memcpy(d + (ks*4 + t)*128 + i*16, row8 + ks*16, 16);
+        } else {
+            for (size_t ks=0; ks<KS; ks++) std::memset(d + (ks*4 + t)*128 + i*16, 0, 16);
+        }
+        for (int c=0; c<8; c++) sc[(size_t)t*64 + i*8 + c] = s1;
+    }
+}
+
+// i8_cell with an fp32 row-major epilogue: rows [mb*32, mb*32 + n) of job.out.
+inline void i8_cell_f32(const int8_t* a, const float* sc, const ImeI8F32Job& job, const int8_t* Wt,
+                        int nb, int mb, int n, size_t KS) {
+    alignas(128) int32_t c[8*64];
+    alignas(128) float f[64];
+    i8_tile(c, a, Wt + (size_t)nb*KS*256, KS, 128, 64, 0);
+    for (int h=0; h<2; h++) {
+        const vfloat32m2_t ws = __riscv_vle32_v_f32m2(job.ws_tiles + ((size_t)nb*2 + h)*64, 64);
+        const vfloat32m2_t bs = __riscv_vle32_v_f32m2(job.bias_tiles + ((size_t)nb*2 + h)*64, 64);
+        for (int t=0; t<4 && t*8 < n; t++) {
+            const vfloat32m2_t v = __riscv_vfcvt_f_x_v_f32m2(__riscv_vle32_v_i32m2(c + ((size_t)t*2 + h)*64, 64), 64);
+            __riscv_vse32_v_f32m2(f, __riscv_vfmadd_vv_f32m2(__riscv_vfmul_vv_f32m2(v, ws, 64),
+                __riscv_vle32_v_f32m2(sc + (size_t)t*64, 64), bs, 64), 64);
+            for (int i=0; i<8 && t*8 + i < n; i++)
+                std::memcpy(job.out + ((size_t)mb*32 + t*8 + i)*job.N + nb*16 + h*8, f + i*8, 32);
+        }
+    }
+}
+
+} // namespace
+
+void ime_f32_linear_i8(const ImeI8F32Job* jobs, int n_jobs, const float* x, int rows, int K) {
+    const int MB = (rows + 31)/32;
+    const size_t KS = (size_t)K/16, astep = KS*4*128;
+#if defined(_OPENMP)
+    const int nt = omp_in_parallel() ? 1 : omp_get_max_threads();
+#else
+    const int nt = 1;
+#endif
+    // As ime_f16_linear_i8: each thread quantizes a chunk of row blocks into its
+    // TCM block and runs every weight panel of every job over it; the cells
+    // (row block, panel) are split evenly and statically, block-major.
+    int total_nb = 0;
+    for (int j=0; j<n_jobs; j++) total_nb += jobs[j].N/16;
+    auto run = [&](int b0, int bn, int p0, int p1) {
+        static thread_local avec<int8_t> heap, row8;
+        static thread_local avec<float> scs;
+        if (row8.size() < (size_t)K) row8.resize((size_t)K);
+        size_t tb = 0;
+        int8_t* buf = static_cast<int8_t*>(ime_tcm_bytes(&tb));
+        int cap = (int)(tb/astep);
+        if (cap < 1) {
+            cap = std::max(1, (int)(((size_t)384 << 10)/astep));
+            if (heap.size() < (size_t)cap*astep) heap.resize((size_t)cap*astep);
+            buf = heap.data();
+        }
+        if (scs.size() < (size_t)cap*256) scs.resize((size_t)cap*256);
+        for (int c0=b0; c0<b0+bn; c0+=cap) {
+            const int cn = std::min(cap, b0 + bn - c0);
+            for (int i=0; i<cn; i++) {
+                const int mb = c0 + i;
+                quant_rows_f32(buf + (size_t)i*astep, scs.data() + (size_t)i*256, x + (size_t)mb*32*K,
+                               std::min(32, rows - mb*32), K, KS, row8.data());
+            }
+            int base = 0;
+            for (int j=0; j<n_jobs; j++) {
+                const ImeI8F32Job& job = jobs[j];
+                const int NB = job.N/16;
+                const int nb0 = std::max(p0 - base, 0), nb1 = std::min(p1 - base, NB);
+                base += NB;
+                const int8_t* Wt = job.Wq + i8_ime_offset(job.N, K);
+                for (int nb=nb0; nb<nb1; nb++)
+                    for (int i=0; i<cn; i++)
+                        i8_cell_f32(buf + (size_t)i*astep, scs.data() + (size_t)i*256, job, Wt, nb, c0 + i,
+                                    std::min(32, rows - (c0 + i)*32), KS);
+            }
+        }
+    };
+    const long cells = (long)MB*total_nb;
+    const int nw = (int)std::min<long>(nt, cells);
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static, 1) num_threads(nw)
+#endif
+    for (int t=0; t<nw; t++) {
+        const long f0 = cells*t/nw, f1 = cells*(t + 1)/nw;
+        int bs = (int)(f0/total_nb), ps = (int)(f0%total_nb);
+        const int be = (int)(f1/total_nb), pe = (int)(f1%total_nb);
+        if (bs == be) { if (pe > ps) run(bs, 1, ps, pe); continue; }
+        if (ps > 0) { run(bs, 1, ps, total_nb); bs++; }
+        if (be > bs) run(bs, be - bs, 0, total_nb);
+        if (pe > 0) run(be, 1, 0, pe);
+    }
+}
+
 } // namespace tcpu
 
 #endif // TCPU_HAL_RVV && TCPU_RVV_IME_I8

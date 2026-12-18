@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serve a vla.simd SmolVLA or TurboVLA checkpoint over vla.cpp's ZeroMQ + protobuf protocol.
+"""Serve a vla.simd SmolVLA, TurboVLA or BitVLA checkpoint over vla.cpp's ZeroMQ + protobuf protocol.
 
 vla.cpp's simulator clients (eval/client/run_sim_client_direct.py for LIBERO)
 then run against vla.simd unchanged: only --vla-addr differs, so task-success
@@ -190,9 +190,54 @@ class Turbovla:
         return out
 
 
+class Bitvla:
+    """BitVLA from vla.cpp's int2-packed GGUF (the engine mounts it directly).
+
+    images  RGB_U8 at the checkpoint's size, flipped and cropped by the client
+    tokens  the client's prompt ids, image and proprio markers in place
+    state   normalized by the client with the checkpoint's statistics
+    reply   [chunk, action_dim]: env units except the gripper, as vla-server
+            returns them (the client binarizes and flips the gripper)
+    """
+
+    def __init__(self, args, model_path):
+        lib = args.lib or os.environ.get("VLA_SIMD_BITVLA_LIB", "libvla_simd_bitvla.so")
+        L = self.L = ctypes.CDLL(lib)
+        L.vla_bitvla_load.restype = ctypes.c_void_p
+        L.vla_bitvla_load.argtypes = [ctypes.c_char_p]
+        for n in ("chunk", "action_dim", "proprio_dim", "img_size", "int8_layers"):
+            getattr(L, "vla_bitvla_" + n).argtypes = [ctypes.c_void_p]
+        L.vla_bitvla_predict.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p,
+                                         ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p]
+        self.h = L.vla_bitvla_load(os.path.expanduser(model_path).encode())
+        if not self.h:
+            sys.exit(f"cannot load BitVLA from {model_path}")
+        self.chunk, self.adim = L.vla_bitvla_chunk(self.h), L.vla_bitvla_action_dim(self.h)
+        self.pdim, self.img = L.vla_bitvla_proprio_dim(self.h), L.vla_bitvla_img_size(self.h)
+
+    def describe(self):
+        return (f"bitvla: chunk {self.chunk} x {self.adim}, {self.img} px, "
+                f"{self.L.vla_bitvla_int8_layers(self.h)} BitLinears on the int8 kernel")
+
+    def predict(self, req, pb):
+        frames = frames_u8(req, pb, len(req.images))
+        if frames.shape[1:] != (self.img, self.img, 3):
+            raise ValueError(f"images are {frames.shape[1:]}, checkpoint wants {self.img}x{self.img}")
+        toks = np.ascontiguousarray(req.lang_tokens, np.int32)
+        st = np.zeros(self.pdim, np.float32)
+        n = min(self.pdim, len(req.state))
+        st[:n] = np.asarray(req.state, np.float32)[:n]
+        out = np.zeros((self.chunk, self.adim), np.float32)
+        rc = self.L.vla_bitvla_predict(self.h, frames.ctypes.data, frames.shape[0], toks.ctypes.data,
+                                       len(toks), st.ctypes.data, out.ctypes.data)
+        if rc != 0:
+            raise RuntimeError(f"vla_bitvla_predict returned {rc}")
+        return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", choices=("smolvla", "turbovla"), required=True)
+    ap.add_argument("--model", choices=("smolvla", "turbovla", "bitvla"), required=True)
     ap.add_argument("--model-dir", required=True, help="a vla.simd or vla.cpp .gguf, or a staged directory")
     ap.add_argument("--lib", default=None, help="engine library (default: the installed or built one)")
     ap.add_argument("--bind", default="tcp://127.0.0.1:5556")
@@ -203,11 +248,15 @@ def main():
     args = ap.parse_args()
 
     pb = load_pb(args.pb_dir, args.proto)
-    if args.lib is None:
-        from vla_simd.policy_server import MODELS
-        args.lib = MODELS[args.model].default_lib
-    model_dir = gguf_stage.stage(os.path.expanduser(args.model_dir), args.model)
-    model = (Smolvla if args.model == "smolvla" else Turbovla)(args, model_dir)
+    if args.model == "bitvla":
+        model_dir = os.path.expanduser(args.model_dir)
+        model = Bitvla(args, model_dir)
+    else:
+        if args.lib is None:
+            from vla_simd.policy_server import MODELS
+            args.lib = MODELS[args.model].default_lib
+        model_dir = gguf_stage.stage(os.path.expanduser(args.model_dir), args.model)
+        model = (Smolvla if args.model == "smolvla" else Turbovla)(args, model_dir)
     print(f"vla.simd {model.describe()} | {model_dir}", flush=True)
     save_dir = Path(args.save_requests).expanduser() if args.save_requests else None
     if save_dir:

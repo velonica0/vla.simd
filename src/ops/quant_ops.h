@@ -95,6 +95,16 @@ struct ImeI8Job { uint16_t* out; const int8_t* Wq; const float* ws_tiles; const 
 bool ime_f16_i8_ok();
 void ime_f16_linear_i8(const ImeI8Job* jobs, int n_jobs, const uint16_t* x, int rows, int K);
 
+// The same integer kernel and TCM row chunking with fp32 activations on both
+// sides: x [rows][K] and each job's out [rows][N] are plain row-major fp32. For
+// models whose activations leave fp16's range between layers (BitNet: the
+// residual stream reaches 6e4 and the ReLU^2 gate 1e9), so no tile tensor can
+// hold them; the integer GEMM itself does not care. ws_tiles and bias_tiles as
+// for ime_f16_linear_i8; K and every N a multiple of 16.
+struct ImeI8F32Job { float* out; const int8_t* Wq; const float* ws_tiles; const float* bias_tiles; int N; };
+bool ime_f32_i8_ok();
+void ime_f32_linear_i8(const ImeI8F32Job* jobs, int n_jobs, const float* x, int rows, int K);
+
 // Scalar reference for the same call, compiled on every backend. Integer
 // accumulation has no reorder freedom, so a vector kernel must match it exactly;
 // the tests assert that.
