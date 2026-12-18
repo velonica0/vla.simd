@@ -496,14 +496,16 @@ bool ime_attention_enabled() {
 bool ime_attention(float* out, const float* Q, const float* K, const float* V,
                    int seq_q, int seq_k, int n_q, int n_kv, int head_dim,
                    float scale, const float* mask) {
-    if (head_dim % 16 != 0 || head_dim > 256 || seq_q <= 0 || seq_k <= 0 || !ime_attention_enabled()) return false;
+    // head_dim a multiple of 8 (QK^T reduces in 8s); P V pads it to whole 16-column
+    // tiles with zero V columns (SigLIP's 72 -> 80) and writes back head_dim.
+    if (head_dim % 8 != 0 || head_dim > 256 || seq_q <= 0 || seq_k <= 0 || !ime_attention_enabled()) return false;
     const int    group = n_q/n_kv;
     const int    QB    = 8*MT;
     const size_t SLAB  = (size_t)MT*64;                // one 8-key group of a block, fp32
     const size_t SKP   = ((size_t)seq_k + 15)/16*16;   // keys padded to a weight tile
     const size_t K8q   = (size_t)head_dim/8;           // QK reduction steps
     const size_t K8p   = SKP/8;                        // key groups
-    const size_t NBD   = (size_t)head_dim/16;          // output tiles per row block
+    const size_t NBD   = ((size_t)head_dim + 15)/16;   // output tiles per row block
     const size_t kp_n  = SKP/16*K8q*128;               // per kv head
     const size_t vt_n  = NBD*K8p*128;                  // per kv head
     const size_t ldkv  = (size_t)n_kv*head_dim;        // K/V row stride
@@ -587,6 +589,7 @@ bool ime_attention(float* out, const float* Q, const float* K, const float* V,
                 } else {
                     std::memset(rows[c], 0, head_dim*sizeof(_Float16));
                 }
+                std::memset(rows[c] + head_dim, 0, (NBD*16 - head_dim)*sizeof(_Float16));
             }
             for (size_t nb=0; nb<NBD; nb++) {
                 _Float16* d = vt + kv*vt_n + (nb*K8p + k8)*128;
@@ -761,6 +764,7 @@ bool ime_attention(float* out, const float* Q, const float* K, const float* V,
                 const int t = r/8, rr = r%8;
                 for (size_t nb=0; nb<NBD; nb++)
                     for (int hh=0; hh<2; hh++) {
+                        if (nb*16 + hh*8 >= (size_t)head_dim) break;   // padded columns
                         const float* src = oacc.data() + nb*2*SLAB + ((t*2 + hh)*8 + rr)*8;
                         for (int cc=0; cc<8; cc++) o[nb*16 + hh*8 + cc] = src[cc]*il;
                     }
