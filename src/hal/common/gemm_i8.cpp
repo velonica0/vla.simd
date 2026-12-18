@@ -355,6 +355,8 @@ void dense_linear_i8_pre(float* out, const int8_t* xq, const float* ascale,
 bool ime_f16_i8_ok() { return false; }
 void ime_f16_linear_i8(const ImeI8Job*, int, const uint16_t*, int, int) { std::abort(); }
 bool ime_f32_i8_ok() { return false; }
+size_t i8_t2_bytes(int, int) { return 0; }
+bool i8_t2_pack(uint8_t*, const int8_t*, int, int) { return false; }
 void ime_f32_linear_i8(const ImeI8F32Job*, int, const float*, int, int) { std::abort(); }
 #endif
 

@@ -101,9 +101,20 @@ void ime_f16_linear_i8(const ImeI8Job* jobs, int n_jobs, const uint16_t* x, int 
 // residual stream reaches 6e4 and the ReLU^2 gate 1e9), so no tile tensor can
 // hold them; the integer GEMM itself does not care. ws_tiles and bias_tiles as
 // for ime_f16_linear_i8; K and every N a multiple of 16.
-struct ImeI8F32Job { float* out; const int8_t* Wq; const float* ws_tiles; const float* bias_tiles; int N; };
+struct ImeI8F32Job { float* out; const int8_t* Wq; const float* ws_tiles; const float* bias_tiles; int N;
+                     const uint8_t* W2 = nullptr; };
 bool ime_f32_i8_ok();
 void ime_f32_linear_i8(const ImeI8F32Job* jobs, int n_jobs, const float* x, int rows, int K);
+
+// Ternary weights (every value of the tile-order copy -127, 0 or 127, as BitNet's
+// BitLinears quantize) can also be kept at 2 bits: per 16-column panel of
+// KS*256 int8, four bit-planes of KS*64 bytes, byte b of plane s holding value
+// s*KS*64 + b as code+1. W2 then expands a panel back to -127, 0, 127 in L1
+// just before the kernel, so a quarter of the weight bytes cross the L2 and
+// DRAM. i8_t2_pack returns false, and writes nothing useful, when the weights
+// are not ternary.
+size_t i8_t2_bytes(int N, int K);
+bool i8_t2_pack(uint8_t* dst, const int8_t* Wq, int N, int K);
 
 // Scalar reference for the same call, compiled on every backend. Integer
 // accumulation has no reorder freedom, so a vector kernel must match it exactly;

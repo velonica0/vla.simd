@@ -621,6 +621,46 @@ inline void i8_epi_to(float* dst, size_t ld, size_t col, const int32_t* c, const
 
 } // namespace
 
+size_t i8_t2_bytes(int N, int K) { return (size_t)N*K/4; }
+
+bool i8_t2_pack(uint8_t* dst, const int8_t* Wq, int N, int K) {
+    if (N%16 || K%16) return false;
+    const size_t KS = (size_t)K/16, P = KS*256, Q = P/4;
+    const int8_t* Wt = Wq + i8_ime_offset(N, K);
+    for (int nb=0; nb<N/16; nb++) {
+        const int8_t* w = Wt + (size_t)nb*P;
+        uint8_t* d = dst + (size_t)nb*Q;
+        for (size_t b=0; b<Q; b++) {
+            uint8_t v = 0;
+            for (int s=0; s<4; s++) {
+                const int q = w[s*Q + b];
+                if (q != 0 && q != 127 && q != -127) return false;
+                v |= (uint8_t)(q/127 + 1) << (2*s);
+            }
+            d[b] = v;
+        }
+    }
+    return true;
+}
+
+namespace {
+
+// One panel of i8_t2_pack planes (Q bytes each) -> KS*256 int8 of -127, 0, 127:
+// the int8 panel itself, so results are bit-identical to the int8 copy's.
+inline void t2_unpack(int8_t* out, const uint8_t* in, size_t Q) {
+    for (size_t b=0, vl; b<Q; b+=vl) {
+        vl = __riscv_vsetvl_e8m4(Q - b);
+        const vuint8m4_t v = __riscv_vle8_v_u8m4(in + b, vl);
+        for (int s=0; s<4; s++) {
+            const vuint8m4_t c = __riscv_vand_vx_u8m4(__riscv_vsrl_vx_u8m4(v, 2*s, vl), 3, vl);
+            __riscv_vse8_v_i8m4(out + s*Q + b, __riscv_vmul_vx_i8m4(__riscv_vsub_vx_i8m4(
+                __riscv_vreinterpret_v_u8m4_i8m4(c), 1, vl), 127, vl), vl);
+        }
+    }
+}
+
+} // namespace
+
 namespace {
 
 // Spin barrier for the threads of one cluster: they sit on dedicated cores, and
@@ -681,15 +721,29 @@ void ime_f32_linear_i8(const ImeI8F32Job* jobs, int n_jobs, const float* x, int 
     // rows are 64 bytes each, and stored straight into a wide [rows][N] matrix
     // they cost more than the GEMM (BitNet's gate/up, N = 13824): staging took
     // 30% off BitVLA's int8 layers.
-    auto group = [&](const Ctx& c, const ImeI8F32Job& job, int g0, int gn, int c0, int cn) {
+    // Ternary layers with a 2-bit copy expand each panel into L1 just before the
+    // kernel when at least three row blocks then use it: a quarter of the weight
+    // bytes cross the L2 and DRAM (BitVLA's gate/up -21%, o -30%), while with one
+    // or two blocks per panel the expansion costs more than it saves.
+    auto group = [&](const Ctx& c, const ImeI8F32Job& job0, int g0, int gn, int c0, int cn) {
+        const bool t2 = job0.W2 && cn >= 3;
+        const ImeI8F32Job& job = job0;
         const int8_t* Wt = job.Wq + i8_ime_offset(job.N, K);
-        for (int nb=g0; nb<g0+gn; nb++)
+        static thread_local avec<int8_t> wbuf;
+        if (t2 && wbuf.size() < KS*256) wbuf.resize(KS*256);
+        for (int nb=g0; nb<g0+gn; nb++) {
+            const int8_t* w = Wt + (size_t)nb*KS*256;
+            if (t2) {
+                t2_unpack(wbuf.data(), job.W2 + (size_t)nb*KS*64, KS*64);
+                w = wbuf.data();
+            }
             for (int i=0; i<cn; i++) {
                 alignas(128) int32_t acc[8*64];
-                i8_tile(acc, c.buf + (size_t)i*astep, Wt + (size_t)nb*KS*256, KS, 128, 64, 0);
+                i8_tile(acc, c.buf + (size_t)i*astep, w, KS, 128, 64, 0);
                 i8_epi_to(c.stage + (size_t)i*32*SG*16, (size_t)SG*16, (size_t)(nb - g0)*16, acc,
                           c.scs + (size_t)i*256, job, nb, std::min(32, rows - (c0 + i)*32));
             }
+        }
         for (int i=0; i<cn; i++) {
             const int n = std::min(32, rows - (c0 + i)*32);
             for (int r=0; r<n; r++)

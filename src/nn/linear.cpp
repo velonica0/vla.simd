@@ -126,6 +126,15 @@ bool Linear::init_int8() {
         ime_f16_bias_tiles(i8_ws_tiles.data(), wscale.data(), N);
         ime_f16_bias_tiles(i8_bias_tiles.data(), bias, N);
     }
+    // Ternary weights (BitNet) also keep a 2-bit copy for ime_f32_linear_i8.
+    packed_t2.clear();
+    if (ime_f32_i8_ok() && N%16 == 0 && K%16 == 0) {
+        packed_t2.resize(i8_t2_bytes(N, K));
+        if (!i8_t2_pack(packed_t2.data(), Wq, N, K)) {
+            packed_t2.clear();
+            packed_t2.shrink_to_fit();
+        }
+    }
 
     // The fp32/bf16 panels are dead weight once the int8 path owns forward():
     // drop them (4 or 2 bytes/weight against 1) rather than keep a fallback
@@ -189,7 +198,8 @@ void Linear::forward_rows(std::initializer_list<RowJob> jobs, const float* x, in
     for (const RowJob& j : jobs) {
         const Linear& l = *j.l;
         if (ni < 4 && l.Wq && !l.i8_ws_tiles.empty() && l.K%16 == 0 && ime_f32_i8_ok()) {
-            ij[ni++] = {j.out, l.Wq, l.i8_ws_tiles.data(), l.i8_bias_tiles.data(), l.N};
+            ij[ni++] = {j.out, l.Wq, l.i8_ws_tiles.data(), l.i8_bias_tiles.data(), l.N,
+                        l.packed_t2.empty() ? nullptr : l.packed_t2.data()};
             K = l.K;
         } else {
             l.forward(j.out, x, rows);

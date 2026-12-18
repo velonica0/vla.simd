@@ -135,6 +135,7 @@ struct Linear {
     wvec<int32_t> packed_i8;          // int32-typed: see packed_i8_words
     std::vector<float> i8_ws_tiles, i8_bias_tiles;   // wscale and bias as [N/8][64] tiles (int8 on tile tensors)
     std::vector<float> wscale;          // per-output-row weight scale
+    wvec<uint8_t> packed_t2;          // ternary layers: 2-bit planes (i8_t2_pack)
 };
 
 } // namespace nn
